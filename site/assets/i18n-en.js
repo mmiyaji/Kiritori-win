@@ -3,17 +3,22 @@ window.KR_EN = {
  "meta.title": "Kiritori — Screen capture app for Windows",
  "meta.description": "Kiritori is a screen capture app for Windows. Keep a captured region on top, add arrows and mosaic, copy text with OCR, and show or record part of the screen live.",
  "skip": "Skip to content",
+ "nav.overview": "Overview",
  "nav.features": "Features",
  "nav.usage": "How to use",
  "nav.tips": "Tips",
  "nav.faq": "FAQ",
 
- "lead": "Kiritori is a screen capture app for Windows. The region you select stays on top of your desktop as a borderless window, so you can keep it beside whatever you are working on. You can add arrows and mosaic to a capture, copy text with OCR, and watch or record a part of the screen live.",
+ "subtitle": "Screen capture for Windows",
+ "lead": "Select a region of your screen to capture it and immediately keep it on top of your desktop. Keep a reference beside your work while using another app.",
+ "hero.caption": "Keep a captured region visible while you work in another app",
+ "hero.shortcut": "Select a region",
  "meta": "Windows 10 (1809 or later) / 11 · x64 · Latest version 1.8.0",
  "github": "Source code (GitHub)",
 
  "demo.capture": "Capture and pin",
  "demo.live": "Live preview",
+ "h.demo": "Watch it in use",
 
  "h.features": "Features",
  "f1.t": "Pin a captured region on top",

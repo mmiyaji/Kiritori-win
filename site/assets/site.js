@@ -17,16 +17,20 @@
     document.querySelectorAll('[data-img]').forEach(function (el) {
       var key = 'img.' + el.getAttribute('data-img');
       var img = el.tagName === 'IMG' ? el : el.querySelector('img');
-      if (el.tagName === 'A') {
-        el.href = el.getAttribute('href').replace('-ja.', '-en.');
-        if (EN[key]) el.setAttribute('data-description', EN[key]);
+      var link = el.tagName === 'A' ? el : el.closest('a.glightbox');
+      if (link) {
+        link.href = link.getAttribute('href').replace('-ja.', '-en.');
+        if (EN[key]) link.setAttribute('data-description', EN[key]);
       }
       if (img) {
         img.src = img.getAttribute('src').replace('-ja.', '-en.');
         if (EN[key]) img.alt = EN[key];
       }
     });
-    document.querySelectorAll('[data-en-src]').forEach(function (img) { img.src = img.getAttribute('data-en-src'); });
+    document.querySelectorAll('[data-en-src]').forEach(function (img) {
+      img.src = img.getAttribute('data-en-src');
+      if (img.closest('.store-badge')) img.alt = 'Get it from Microsoft Store';
+    });
   }
   root.classList.remove('en-pending');
 
@@ -47,6 +51,10 @@
     });
     var links = function () { return Array.prototype.slice.call(langList.querySelectorAll('a')); };
     var setOpen = function (open, focusFirst) {
+      if (open) langList.querySelectorAll('a[data-lang]').forEach(function (link) {
+        var code = link.getAttribute('data-lang');
+        link.href = location.pathname + (code === 'ja' ? '' : '?lang=' + code) + location.hash;
+      });
       langList.hidden = !open;
       langButton.setAttribute('aria-expanded', open ? 'true' : 'false');
       if (open && focusFirst) (langList.querySelector('[aria-current]') || links()[0]).focus();
@@ -83,12 +91,13 @@
     });
   }
 
-  // Header navigation: keep the chosen section highlighted through smooth scrolling,
-  // then follow the section beneath the sticky header as the reader scrolls.
-  var navLinks = Array.prototype.slice.call(document.querySelectorAll('header nav a[href^="#"]'));
+  // Sidebar navigation: retain the chosen section during smooth scrolling,
+  // then follow the section beneath the page's scroll padding.
+  var sidebarNav = document.querySelector('.sidebar nav');
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll(sidebarNav ? '.sidebar nav a[href^="#"]' : 'header nav a[href^="#"]'));
   var sections = navLinks.map(function (link) { return document.getElementById(link.getAttribute('href').slice(1)); })
     .filter(function (section) { return section; });
-  var header = document.querySelector('header');
+  var header = sidebarNav ? null : document.querySelector('header');
   function markSection(id) {
     navLinks.forEach(function (link) {
       var on = !!id && link.getAttribute('href') === '#' + id;
@@ -101,7 +110,7 @@
     var headerBottom = header ? header.getBoundingClientRect().bottom : 0;
     var scrollPadding = window.getComputedStyle ? parseFloat(window.getComputedStyle(document.documentElement).scrollPaddingTop) || 0 : 0;
     var threshold = Math.max(headerBottom, scrollPadding) + 1;
-    var currentId = null;
+    var currentId = sidebarNav ? sections[0].id : null;
     sections.forEach(function (section) {
       if (section.getBoundingClientRect().top <= threshold) currentId = section.id;
     });
@@ -166,6 +175,10 @@
   // Demo video: switch between the capture and live preview clips.
   var video = document.getElementById('demo');
   if (video) {
+    var demoDetails = video.closest('.demo-details');
+    if (demoDetails) demoDetails.addEventListener('toggle', function () {
+      if (!demoDetails.open) video.pause();
+    });
     var sizeTag = document.getElementById('video-size');
     if (sizeTag) video.addEventListener('loadedmetadata', function () {
       sizeTag.textContent = video.videoWidth + ' × ' + video.videoHeight;
