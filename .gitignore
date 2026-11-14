@@ -122,3 +122,9 @@ Kiritori/ThirdParty/*/*.exe
 *log
 .claude/
 memory-dumps/
+
+# Local agent preferences and review artifacts
+/AGENTS.md
+/WEBSITE_PUBLISHING.md
+/design-qa.md
+/artifacts/

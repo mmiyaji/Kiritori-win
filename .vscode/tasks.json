@@ -100,14 +100,14 @@
     {
       "label": "Build Kiritori (Debug)",
       "type": "process",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\2022\\BuildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
       "args": ["Kiritori.sln", "/p:Configuration=Debug", "/m:1"],
       "problemMatcher": "$msCompile"
     },
     {
       "label": "Build Kiritori (Release)",
       "type": "process",
-      "command": "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
+      "command": "${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\2022\\BuildTools\\MSBuild\\Current\\Bin\\MSBuild.exe",
       "args": ["Kiritori.sln", "/p:Configuration=Release", "/m:1"],
       "problemMatcher": "$msCompile"
     }
