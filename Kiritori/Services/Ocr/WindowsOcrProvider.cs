@@ -41,16 +41,11 @@ namespace Kiritori.Services.Ocr
             SoftwareBitmap swb = null;
             try
             {
-                // 1) 前処理（必要に応じて拡大）。拡大倍率を覚えておく（BoundingBox 補正用）
-                float preprocessScale = 1.0f;
-                if (opt != null && opt.Preprocess)
-                {
-                    working = Preprocess(bmp, out preprocessScale);
-                }
-                else
-                {
-                    working = (Bitmap)bmp.Clone();
-                }
+                // Windows rejects images whose width or height exceeds its runtime limit.
+                // Preserve detail when upscaling small text; fit oversized inputs even when
+                // optional preprocessing is off, instead of handing the engine an invalid bitmap.
+                Size target = GetRecognitionSize(bmp.Size, opt != null && opt.Preprocess, (int)OcrEngine.MaxImageDimension);
+                working = target == bmp.Size ? (Bitmap)bmp.Clone() : ResizeForRecognition(bmp, target);
 
                 // 2) SoftwareBitmap 化
                 swb = await ToSoftwareBitmapAsync(working).ConfigureAwait(false);
@@ -84,22 +79,22 @@ namespace Kiritori.Services.Ocr
                 List<OcrWordBox> words = null;
                 if (opt != null && opt.ReturnWithBoundingBoxes && native.Lines != null)
                 {
-                    float invScale = (preprocessScale > 0f) ? (1.0f / preprocessScale) : 1.0f;
+                    double toSourceX = (double)bmp.Width / working.Width;
+                    double toSourceY = (double)bmp.Height / working.Height;
                     words = native.Lines
                         .SelectMany(l => l.Words)
                         .Select(w =>
                         {
-                            int x = (int)Math.Round(w.BoundingRect.X * invScale);
-                            int y = (int)Math.Round(w.BoundingRect.Y * invScale);
-                            int wdt = (int)Math.Round(w.BoundingRect.Width * invScale);
-                            int hgt = (int)Math.Round(w.BoundingRect.Height * invScale);
-                            if (wdt < 1) wdt = 1;
-                            if (hgt < 1) hgt = 1;
+                            var rect = w.BoundingRect;
+                            int left = Math.Max(0, Math.Min(bmp.Width - 1, (int)Math.Round(rect.X * toSourceX)));
+                            int top = Math.Max(0, Math.Min(bmp.Height - 1, (int)Math.Round(rect.Y * toSourceY)));
+                            int right = Math.Max(left + 1, Math.Min(bmp.Width, (int)Math.Round((rect.X + rect.Width) * toSourceX)));
+                            int bottom = Math.Max(top + 1, Math.Min(bmp.Height, (int)Math.Round((rect.Y + rect.Height) * toSourceY)));
 
                             return new OcrWordBox
                             {
                                 Text = w.Text,
-                                Bounds = new Rectangle(x, y, wdt, hgt)
+                                Bounds = Rectangle.FromLTRB(left, top, right, bottom)
                             };
                         })
                         .ToList();
@@ -240,21 +235,31 @@ namespace Kiritori.Services.Ocr
 
         // ===== 前処理・画像変換・整形 =====
 
-        // 2倍拡大（必要に応じて調整可能）。倍率を out で返す
-        private static Bitmap Preprocess(Bitmap src, out float scale)
+        private static Size GetRecognitionSize(Size source, bool preprocess, int limit)
         {
-            scale = 2.0f;
-            var outBmp = new Bitmap(
-                (int)Math.Max(1, Math.Round(src.Width * scale)),
-                (int)Math.Max(1, Math.Round(src.Height * scale)),
-                System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            double scale = Math.Min(preprocess ? 2d : 1d, (double)limit / Math.Max(source.Width, source.Height));
+            return new Size(
+                Math.Max(1, Math.Min(limit, (int)Math.Round(source.Width * scale))),
+                Math.Max(1, Math.Min(limit, (int)Math.Round(source.Height * scale))));
+        }
 
-            using (var g = Graphics.FromImage(outBmp))
+        private static Bitmap ResizeForRecognition(Bitmap src, Size target)
+        {
+            var output = new Bitmap(target.Width, target.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            try
             {
-                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                g.DrawImage(src, new Rectangle(0, 0, outBmp.Width, outBmp.Height));
+                using (var g = Graphics.FromImage(output))
+                {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(src, new Rectangle(Point.Empty, target));
+                }
+                return output;
             }
-            return outBmp;
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
         }
 
         private static async Task<SoftwareBitmap> ToSoftwareBitmapAsync(Bitmap bmp)
