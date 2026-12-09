@@ -17,46 +17,73 @@ namespace Kiritori.Services.Recording
         {
             if (frames == null || frames.Count == 0) throw new ArgumentException("frames empty");
             if (delaysCs == null || delaysCs.Count != frames.Count) throw new ArgumentException("delays length mismatch");
-            Directory.CreateDirectory(Path.GetDirectoryName(outPath));
-
+            string destination = Path.GetFullPath(outPath);
+            string directory = Path.GetDirectoryName(destination);
+            Directory.CreateDirectory(directory);
             ImageCodecInfo gifEnc = GetEncoder(ImageFormat.Gif);
             if (gifEnc == null) throw new InvalidOperationException("GIF encoder not found");
 
-            // 先頭フレームに全フレーム分の遅延とループ回数を埋めてから MultiFrame 保存
+            // GDI+ writes the first frame before SaveAdd/Flush can report failure.
+            // Keep incomplete output private and never truncate an existing recording.
+            string temporary = Path.Combine(directory, ".kiritori-gif-" + Guid.NewGuid().ToString("N") + ".tmp");
+            bool ownsTemporary = false;
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                {
+                    ownsTemporary = true;
+                    Encode(frames, delaysCs, stream, loopForever, gifEnc);
+                }
+                if (File.Exists(destination)) File.Replace(temporary, destination, null);
+                else File.Move(temporary, destination);
+                ownsTemporary = false;
+            }
+            finally
+            {
+                if (ownsTemporary)
+                {
+                    try { File.Delete(temporary); }
+                    catch (IOException) { /* Preserve the original encoding error. */ }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+        }
+
+        private static void Encode(IList<Bitmap> frames, IList<int> delaysCs, Stream output,
+            bool loopForever, ImageCodecInfo gifEnc)
+        {
             using (Bitmap first = (Bitmap)frames[0].Clone())
             {
-                // ループ回数（0=無限）
-                SetPropertyItem(first, PropertyTagLoopCount, 3 /*Short*/, BitConverter.GetBytes((short)(loopForever ? 0 : 1)));
+                SetPropertyItem(first, PropertyTagLoopCount, 3, BitConverter.GetBytes((short)(loopForever ? 0 : 1)));
 
-                // フレームディレイ（各フレーム4byteの配列）
                 byte[] delayBytes = new byte[4 * delaysCs.Count];
                 for (int i = 0; i < delaysCs.Count; i++)
                 {
-                    // 最低でも2cs(=20ms)程度に丸めると互換性が良い
-                    int cs = delaysCs[i] < 2 ? 2 : delaysCs[i];
-                    byte[] b = BitConverter.GetBytes(cs);
-                    Buffer.BlockCopy(b, 0, delayBytes, i * 4, 4);
+                    int cs = Math.Min(ushort.MaxValue, Math.Max(2, delaysCs[i]));
+                    Buffer.BlockCopy(BitConverter.GetBytes(cs), 0, delayBytes, i * 4, 4);
                 }
-                SetPropertyItem(first, PropertyTagFrameDelay, 4 /*Long*/, delayBytes);
+                SetPropertyItem(first, PropertyTagFrameDelay, 4, delayBytes);
 
-                EncoderParameters ep = new EncoderParameters(1);
-                ep.Param[0] = new EncoderParameter(Encoder.SaveFlag, (long)EncoderValue.MultiFrame);
-                first.Save(outPath, gifEnc, ep);
-
-                // 2枚目以降を追加
-                ep.Param[0] = new EncoderParameter(Encoder.SaveFlag, (long)EncoderValue.FrameDimensionTime);
-                for (int i = 1; i < frames.Count; i++)
+                using (var start = SaveFlag(EncoderValue.MultiFrame))
+                    first.Save(output, gifEnc, start);
+                using (var append = SaveFlag(EncoderValue.FrameDimensionTime))
                 {
-                    using (Bitmap f = (Bitmap)frames[i].Clone())
+                    for (int i = 1; i < frames.Count; i++)
                     {
-                        first.SaveAdd(f, ep);
+                        using (Bitmap frame = (Bitmap)frames[i].Clone())
+                            first.SaveAdd(frame, append);
                     }
                 }
-
-                // Flush
-                ep.Param[0] = new EncoderParameter(Encoder.SaveFlag, (long)EncoderValue.Flush);
-                first.SaveAdd(ep);
+                using (var flush = SaveFlag(EncoderValue.Flush))
+                    first.SaveAdd(flush);
             }
+        }
+
+        private static EncoderParameters SaveFlag(EncoderValue value)
+        {
+            var parameters = new EncoderParameters(1);
+            parameters.Param[0] = new EncoderParameter(Encoder.SaveFlag, (long)value);
+            return parameters;
         }
 
         private static void SetPropertyItem(Image img, int id, short type, byte[] value)
