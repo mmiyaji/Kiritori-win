@@ -20,7 +20,9 @@ Windows 10 (1809+) / Windows 11 (x64) · .NET Framework 4.8
 | 文字を読み取る / OCR | `Ctrl + Shift + 4` |
 | ライブプレビュー / Live preview | `Ctrl + Shift + 6` |
 
-![画面の一部を切り取って表示する例 / Pinned capture example](site/assets/img/pin-doc-ja.webp)
+![2013年当時、旧公式サイトを切り取って半透明表示した例 / Original 2013 floating capture of the former website](screenshot/screenshot01.png)
+
+*2013年当時の表示例です。現在の画面とは異なります。 / Original 2013 demonstration; current appearance differs.*
 
 画像の拡大縮小、コピー、保存などは右クリックメニューから操作できます。既定のキャプチャキーは設定で変更できます。
 
