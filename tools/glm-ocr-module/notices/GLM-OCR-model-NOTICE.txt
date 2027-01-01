@@ -1,0 +1,30 @@
+GLM-OCR model weights — license and source attribution
+------------------------------------------------------
+Model publisher: Z.ai (Hugging Face organization zai-org).
+Original model: GLM-OCR.
+Original source/model card:
+https://huggingface.co/zai-org/GLM-OCR/tree/2e85a62840ccac27daa451df36c736c4636b8628
+The model card and metadata at that revision explicitly identify the model
+license as MIT. The original, unmodified model card is included separately.
+
+GGUF conversion publisher: ggml-org, converting from zai-org/GLM-OCR using
+convert_hf_to_gguf.py, as stated by its original model card.
+Exact conversion/source revision:
+https://huggingface.co/ggml-org/GLM-OCR-GGUF/tree/65a42de1148dbed2297e922b5dbc7d9b70c36578
+The conversion card is reproduced without modification as GLM-OCR-GGUF-model-card.md.
+Model files:
+  GLM-OCR-Q8_0.gguf
+  mmproj-GLM-OCR-Q8_0.gguf
+No modification to these binary files was made by Kiritori.
+
+The complete standard MIT license text is included as GLM-OCR-model-MIT.txt,
+sourced from SPDX's MIT license text (https://spdx.org/licenses/MIT.html).
+The exact model and conversion revisions do not specify a separate copyright
+notice or year in their model cards or include a standalone LICENSE file.
+Accordingly, the template copyright placeholders are preserved, rather than
+inventing an upstream copyright statement. All rights remain with their
+respective copyright holders; this notice is not a new license grant.
+
+The GLM-OCR SDK repository Apache-2.0 license and llama.cpp MIT license are
+separate license notices, retained in this distribution. PP-DocLayoutV3
+mentioned in the upstream model card is not included in this package.

@@ -1,8 +1,8 @@
 {
-  "version": "1.0.0-preview.1",
+  "version": "1.0.0-preview.2",
   "protocol": 1,
-  "archiveSha256": "1adf22b896f8c31b568daf9d31dbdd62f864ea05797e3954a3177aab88a30d22",
-  "archiveSize": 1495307182,
+  "archiveSha256": "b23167570c606bdf6c104fe179133cb6b3d3587443d73f00e036865fe958e1b2",
+  "archiveSize": 1495310593,
   "files": [
     {
       "name": "ggml-base.dll",
@@ -95,9 +95,24 @@
       "sha256": "1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40"
     },
     {
+      "name": "licenses/GLM-OCR-GGUF-model-card.md",
+      "size": 239,
+      "sha256": "1cc36c11b1123837af16a1ba3a45d1fee170f581859df125eec7390a90475fac"
+    },
+    {
       "name": "licenses/GLM-OCR-SDK-Apache-2.0.txt",
       "size": 11338,
       "sha256": "7cfe2db2477ee1e98b57ea1d8655aa8c39416022bab61aa4303e09af05495797"
+    },
+    {
+      "name": "licenses/GLM-OCR-model-MIT.txt",
+      "size": 1078,
+      "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+    },
+    {
+      "name": "licenses/GLM-OCR-model-NOTICE.txt",
+      "size": 1670,
+      "sha256": "7b4f4a8beee8edcfbd583ca70e55625dae99e9244a6470c5f4abb481f4a09912"
     },
     {
       "name": "licenses/GLM-OCR-model-card.md",

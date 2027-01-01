@@ -1,7 +1,8 @@
 """Produce an exact pinned offline GLM-OCR preview ZIP, only from verified upstream assets."""
 import hashlib, json, pathlib, sys, zipfile, shutil, re
 src=pathlib.Path(sys.argv[1]); out=pathlib.Path(sys.argv[2]); pin=pathlib.Path(sys.argv[3])
-version=sys.argv[4] if len(sys.argv)>4 else "1.0.0-preview.1"
+version=sys.argv[4] if len(sys.argv)>4 else "1.0.0-preview.2"
+if out.exists() or pin.exists(): raise FileExistsError("Choose new output ZIP and pin paths")
 if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-preview\.([1-9][0-9]*))?",version):raise ValueError("Invalid package version")
 def digest(p):
     with p.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
@@ -31,12 +32,24 @@ files={name:runtime/name for name in extracted if name!="LICENSE-LLVM-OpenMP"}
 files["licenses/LLVM-OpenMP.txt"]=runtime/"LICENSE-LLVM-OpenMP"
 files.update({f"models/{n}":src/n for n in expected if n.endswith(".gguf")})
 files.update({"licenses/GLM-OCR-SDK-Apache-2.0.txt":src/"GLM-OCR-LICENSE","licenses/GLM-OCR-model-card.md":src/"GLM-OCR-model-card.md","licenses/llama.cpp-MIT.txt":src/"llama-LICENSE"})
+if version!="1.0.0-preview.1":
+    notice_root=pathlib.Path(__file__).resolve().parent/"notices"
+    notice_expected={
+        "GLM-OCR-GGUF-model-card.md":"1cc36c11b1123837af16a1ba3a45d1fee170f581859df125eec7390a90475fac",
+        "GLM-OCR-model-MIT.txt":"b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5",
+        "GLM-OCR-model-NOTICE.txt":"7b4f4a8beee8edcfbd583ca70e55625dae99e9244a6470c5f4abb481f4a09912",
+    }
+    for name, sha in notice_expected.items():
+        p=notice_root/name
+        if digest(p)!=sha: raise ValueError("Unexpected notice: "+name)
+        files["licenses/"+name]=p
 manifest=[]
-with zipfile.ZipFile(out,"w",compression=zipfile.ZIP_STORED,allowZip64=True) as z:
+with zipfile.ZipFile(out,"x",compression=zipfile.ZIP_STORED,allowZip64=True) as z:
     for name,p in sorted(files.items()):
         size=p.stat().st_size; info=zipfile.ZipInfo(name,date_time=(2026,12,31,0,0,0)); info.file_size=size; info.compress_type=zipfile.ZIP_STORED
         with p.open("rb") as a,z.open(info,"w",force_zip64=size>=2**31) as b:shutil.copyfileobj(a,b)
         manifest.append({"name":name,"size":size,"sha256":digest(p)})
-pin.write_text(json.dumps({"version":version,"protocol":1,"archiveSha256":digest(out),"archiveSize":out.stat().st_size,"files":manifest},indent=2)+"\n",encoding="utf-8")
+with pin.open("x",encoding="utf-8") as f:
+    json.dump({"version":version,"protocol":1,"archiveSha256":digest(out),"archiveSize":out.stat().st_size,"files":manifest},f,indent=2);f.write("\n")
 print(out.stat().st_size,digest(out))
 

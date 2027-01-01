@@ -38,9 +38,16 @@ Use the published upstream files exactly:
   upstream SDK repository license at 0288f96bb9e78cb439883eaa725eeae90bd177c5 (Apache 2.0;
   SDK not used), llama.cpp license at release commit 12994e6f6b5456ad374b9f48846cbfe493cbae04.
   OpenMP notice bundled with runtime. License source hashes are also pinned.
+- The exact upstream conversion card documents its source model and conversion tool.
+  The complete MIT license and model-specific attribution are included in preview.2;
+  the upstream revision has no separate copyright notice or year, so the SPDX template
+  is reproduced without inventing an owner/year. The upstream model card remains unchanged.
 
 Place upstream files in the input directory under the exact names listed in package.py.
-Run python tools/glm-ocr-module/package.py INPUT_DIR OUTPUT_ZIP PIN_JSON with Python 3.11+.
+Run python tools/glm-ocr-module/package.py INPUT_DIR OUTPUT_ZIP PIN_JSON 1.0.0-preview.2 with Python 3.11+.
+The repository's notices/ directory contains the exact model attribution, complete SPDX MIT
+text and upstream GGUF model card. Their hashes are verified before packaging. To reproduce
+the older unpublished package only, pass 1.0.0-preview.1 explicitly; no old ZIP is overwritten.
 The produced pin is compiled into the app. No external manifest or user-supplied hashes.
 The preview archive is local-only; commercial redistribution, upstream license/notice
 inventory, Store acceptance, signed distribution, wider held-out accuracy, and GPU
@@ -48,15 +55,15 @@ contention with active capture must be reviewed before any public release.
 
 ## User-initiated release download (prepared; unpublished)
 
-Release tag: ocr-glm-v1.0.0-preview.1
+Release tag: ocr-glm-v1.0.0-preview.2
 
-Asset: Kiritori-GLM-OCR-Q8-preview1-win-x64.zip
+Asset: Kiritori-GLM-OCR-Q8-1.0.0-preview.2-win-x64.zip
 
-Exact size: 1495307182 bytes
+Exact size: 1495310593 bytes
 
-SHA-256: 1adf22b896f8c31b568daf9d31dbdd62f864ea05797e3954a3177aab88a30d22
+SHA-256: b23167570c606bdf6c104fe179133cb6b3d3587443d73f00e036865fe958e1b2
 
-Expected HTTPS endpoint: https://github.com/mmiyaji/Kiritori-win/releases/download/ocr-glm-v1.0.0-preview.1/Kiritori-GLM-OCR-Q8-preview1-win-x64.zip
+Expected HTTPS endpoint: https://github.com/mmiyaji/Kiritori-win/releases/download/ocr-glm-v1.0.0-preview.2/Kiritori-GLM-OCR-Q8-1.0.0-preview.2-win-x64.zip
 
 The application pins tag, asset, size, archive SHA and every extracted file. Install confirms size/source, streams through the shared FFmpeg release downloader with approved HTTPS redirect hosts and bounded bytes/deadline, reports progress, verifies, extracts and activates atomically. Cancellation before activation or failed verification retains the prior installation and removes owned staging/partial archive. Offline ZIP import remains. No download at startup. This endpoint is intentionally not published; 404 means the preview asset is unavailable, not a reason to fetch arbitrary URLs. Only publish after authorization and release/license review, then verify downloaded bytes, actual install, cancel/reinstall and independent clean-machine runtime. Never change an already published asset without a new version and pin.
 

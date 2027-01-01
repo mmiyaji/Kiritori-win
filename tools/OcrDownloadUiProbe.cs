@@ -98,7 +98,7 @@ internal static class OcrDownloadUiProbe
                 Need(Desc(paddle).OfType<Button>().Any(b=>b.Name=="ModuleAction_ocrImport"&&b.Enabled)&&Desc(glm).OfType<Button>().Any(b=>b.Name=="ModuleAction_glmImport"&&b.Enabled),"Offline import lost");
                 Save(form,Path.Combine(a[1],"ocr-download-en.png"));
                 CheckCancel(pd,"Kiritori-OCR-PP-OCRv6-Small-preview1-win-x64.zip","38.2 MiB");
-                CheckCancel(gd,"Kiritori-GLM-OCR-Q8-preview1-win-x64.zip","1.4 GiB");
+                CheckCancel(gd,"Kiritori-GLM-OCR-Q8-1.0.0-preview.2-win-x64.zip","1.4 GiB");
                 Need(!Directory.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"bin","ocr-enhanced"))&&!Directory.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"bin","ocr-glm")),"Canceled before confirmation created download state");
                 form.Dispose();Pump(100);
             }
