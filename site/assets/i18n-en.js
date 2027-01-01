@@ -36,7 +36,7 @@ window.KR_EN = {
 
  "h.usage": "How to use",
  "u1.t": "Install and launch",
- "u1.d": "Download from <a href=\"https://github.com/mmiyaji/Kiritori-win/releases\">GitHub Releases</a> or get Kiritori from <a href=\"https://apps.microsoft.com/detail/9pd5wck38p07\">Microsoft Store</a>. Launch the app to keep it in the notification area of the taskbar.",
+ "u1.d": "Download from <a href=\"https://github.com/mmiyaji/Kiritori-win/releases/latest\">GitHub Releases</a> or get Kiritori from <a href=\"https://apps.microsoft.com/detail/9pd5wck38p07\">Microsoft Store</a>. Launch the app to keep it in the notification area of the taskbar.",
  "u2.t": "Select a region",
  "u2.d": "Press <kbd>Ctrl + Shift + 5</kbd> and drag over the part of the screen you want.",
  "u3.t": "Work with the capture",
@@ -77,7 +77,7 @@ window.KR_EN = {
 
  "h.faq": "FAQ",
  "q1.q": "Where can I get it?",
- "q1.a": "Get the currently published version from <a href=\"https://github.com/mmiyaji/Kiritori-win/releases\">GitHub Releases</a> or <a href=\"https://apps.microsoft.com/detail/9pd5wck38p07\">Microsoft Store</a>. Available versions may differ by distribution channel. The next-version preview on this page is not yet available for download.",
+ "q1.a": "Get the currently published version from <a href=\"https://github.com/mmiyaji/Kiritori-win/releases/latest\">GitHub Releases</a> or <a href=\"https://apps.microsoft.com/detail/9pd5wck38p07\">Microsoft Store</a>. Available versions may differ by distribution channel. The next-version preview on this page is not yet available for download.",
  "q2.q": "Which versions of Windows are supported?",
  "q2.a": "Windows 10 version 1809 or later, or Windows 11 (x64). .NET Framework 4.8 is required.",
  "q3.q": "Are captures or recognized text sent anywhere?",
