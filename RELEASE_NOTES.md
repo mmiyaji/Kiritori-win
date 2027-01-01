@@ -1,41 +1,61 @@
-# Kiritori v1.8.0 Release Notes / リリースノート
+# Kiritori v27.105.1 Release Notes / リリースノート
 
-Release date / リリース日: 2026-10-12
+Release date / リリース日: 2027-01-02 (JST; planned / 公開予定)
+
+This release retains the calendar-version identifier already used by the reviewed test build. The identifier is not a statement of the actual publication date. Microsoft Store availability may follow separately.
+
+レビュー済みテスト版の CalVer 番号を引き継ぎます。バージョン番号は実際の公開日を示すものではありません。Microsoft Store での提供開始日は別になる場合があります。
 
 ## 日本語
 
-v1.8.0 では、キャプチャ画像への注釈と画像加工を追加しました。
+### キャプチャ・編集・表示
 
-### 新機能
+- 切り取った画像に矩形、矢印、文字、番号マーカー、モザイクなどの注釈を追加できます。矢印スタイル、色、線幅などを選択でき、元に戻す・やり直しにも対応します。
+- 画像全体にモザイク、セピア、グレースケールの効果を適用できます。保存形式は PNG / JPEG / BMP から選べます。
+- 拡大・縮小や手動リサイズ時の描画、極小の範囲、マルチディスプレイの座標と拡大率の処理を見直しました。
 
-- `Ctrl`+`E` または右クリックメニューの 編集 → 注釈を編集 から、矩形、矢印、テキスト、番号付きマーカー、部分モザイクを追加できます。色、線のスタイル、幅、文字サイズとフォントを調整でき、操作の取り消し・やり直しにも対応しました。
-- 編集 → 画像効果 から、キャプチャ画像全体にモザイク、セピア、グレースケールを適用できます。モザイクは3段階で調整でき、元画像を保ったまま表示を切り替えられます。
-- ライブキャプチャにも、加工なし、モザイク、セピア、グレースケールを適用できます。モザイクは3段階で調整でき、選択中の効果は録画にも反映されます。
-- ライブプレビューのタイトルバーを初期状態で非表示にし、設定を次回起動にも引き継ぐようにしました。
-- GIF 録画のメモリ使用量に上限を設け、録画処理の競合とウィンドウ終了時のリソース解放を改善しました。
-- 注釈ツールバー、SVG アイコン、注釈色の選択とカスタムカラーを追加しました。
+### ライブプレビュー・録画
 
-### 修正
+- Windows Graphics Capture を優先するキャプチャ方式を追加しました。対応していない環境やキャプチャ失敗時などは GDI 互換方式に切り替えます。
+- ライブプレビューのフレーム制御、GIF / MP4 録画、メモリ使用量とリソース解放を改善しました。GIF の出力効率も見直しました。
+- MP4 録画用の FFmpeg は設定の拡張機能から追加・管理できます。
 
-- 画像の拡大縮小時に注釈の位置と範囲がずれる問題を修正しました。
-- 注釈ツールやウィンドウのフォーカスを切り替えたときにカスタム色を保持するようにしました。
-- ライブキャプチャ画像を通常のキャプチャウィンドウへ引き継ぐ際の初期フレーム処理を修正しました。
+### OCR
+
+- キャプチャ画像をダブルクリック、右クリックメニュー、または既定の `Ctrl + Shift + T` で文字選択モードに入り、認識された文字の範囲をドラッグしてコピーできます。選択単位は OCR が認識した単語です。
+- Windows OCR の改行・空白・大きな画像の処理を改善し、履歴から認識言語を選んで再認識できるようにしました。
+- 任意の追加モジュールとして PaddleOCR と GLM-OCR（いずれもプレビュー）に対応しました。公開済みモジュールは設定から明示的にインストールでき、処理は端末内で行います。GLM-OCR は約1.5 GBで GPU 搭載環境を推奨します。認識結果は確認してから利用してください。
+
+### 設定・履歴・アップデート
+
+- 設定画面を左サイドバー形式に刷新し、ライト・ダークテーマ、日本語・英語表示、ショートカットの設定を見直しました。
+- 履歴を一覧とプレビューで確認できるようにし、検索、OCR 結果、読み込みの体験を改善しました。
+- スタンドアロン版では GitHub Releases の更新確認と任意の Beta 版確認に対応します。Store 版は Microsoft Store の更新サービスを利用します。
+- 追加モジュールは本体とは独立して管理し、インストール・更新時に整合性を検証します。既定の Windows OCR は追加モジュールを必要としません。
 
 ## English
 
-Version 1.8.0 adds annotations and image effects for captured images.
+### Capture, editing and display
 
-### New features
+- Add rectangles, arrows, text, numbered markers and pixelation to captured images. Choose arrow styles, colors and stroke widths, with undo and redo support.
+- Apply mosaic, sepia and grayscale effects to the entire image. Choose PNG, JPEG or BMP when saving.
+- Improved rendering during zooming and manual resizing, handling of very small capture regions, and coordinate and scaling handling across multiple displays.
 
-- Press `Ctrl`+`E` or choose Edit → Edit annotations to add rectangles, arrows, text, numbered markers, and pixelation. Customize colors, line styles, stroke width, font size, and font family; undo and redo are supported.
-- Choose Edit → Image effects to apply mosaic, sepia, or grayscale to a captured image. Mosaic has three strength levels, and the original image is preserved when switching effects.
-- Live capture also supports mosaic, sepia, and grayscale, with three mosaic strengths. The selected effect is included in recordings.
-- The live preview title bar is hidden by default, and the setting is preserved across launches.
-- Added a memory limit for GIF recording and improved recording concurrency and resource cleanup when windows close.
-- Added an annotation toolbar, SVG icons, color presets, and custom annotation colors.
+### Live preview and recording
 
-### Fixes
+- Added a capture mode that prefers Windows Graphics Capture, with GDI compatibility fallback when the environment or capture operation requires it.
+- Improved live-preview frame control, GIF and MP4 recording, memory handling and resource cleanup. Reviewed GIF output efficiency.
+- Add and manage the FFmpeg module needed for MP4 recording from Settings.
 
-- Fixed annotation alignment and bounds when a captured image is resized.
-- Preserved custom annotation colors when changing tools or window focus.
-- Fixed initial-frame handling when transferring a live capture into a regular capture window.
+### OCR
+
+- Enter text selection mode by double-clicking a captured image, using its context menu, or pressing the default shortcut `Ctrl + Shift + T`. Drag to select and copy recognized text. Selection granularity follows the words identified by OCR.
+- Improved Windows OCR handling of line breaks, whitespace and large images. Choose the recognition language and run OCR again from capture history.
+- Optional PaddleOCR and GLM-OCR modules (both previews) are supported. Published modules can be installed explicitly from Settings, and recognition runs locally. GLM-OCR is approximately 1.5 GB; a GPU-equipped system is recommended. Review recognition results before using them.
+
+### Settings, history and updates
+
+- Redesigned Settings with a left navigation sidebar, light and dark themes, Japanese and English UI improvements, and configurable shortcuts.
+- Added a list-and-preview history layout and improved search, OCR results and loading behavior.
+- The standalone edition can check GitHub Releases for updates, with optional beta checks. The Store edition uses Microsoft Store update services.
+- Optional modules have independent version management and integrity checks for installation and updates. Built-in Windows OCR does not require an additional module.
