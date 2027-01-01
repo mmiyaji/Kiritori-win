@@ -107,7 +107,7 @@ window.KR_EN = {
  "img.sepia": "The original photo and the same capture with sepia",
  "img.effects-menu": "Edit → Image effects menu: None, Mosaic, Sepia, Grayscale",
  "img.recording": "A live preview being recorded and the saved MP4 file",
- "demo.caption.capture": "Example: select a region and pin it on top",
+ "demo.caption.capture": "Select a region and pin it on top (next-version demonstration)",
  "f6.note": "You can also pause and turn the current frame into a regular capture.",
  "f5.note": "<kbd>Ctrl + A</kbd> selects all recognized text; <kbd>Esc</kbd> returns to normal mode. Recognize an entire still capture with <kbd>Ctrl + T</kbd>, or text from a screen region with <kbd>Ctrl + Shift + 4</kbd>.",
  "demo.play.live": "Play the live preview demonstration",
