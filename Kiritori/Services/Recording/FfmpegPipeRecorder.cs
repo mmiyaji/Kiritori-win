@@ -119,7 +119,7 @@ namespace Kiritori.Services.Recording
                     proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
                     _onExited = OnProcessExited;
                     proc.Exited += _onExited;
-                    if (!proc.Start()) throw new InvalidOperationException("Failed to start ffmpeg.");
+                    if (!BinaryProcessInput.Start(proc)) throw new InvalidOperationException("Failed to start ffmpeg.");
                     _proc = proc;
                     _stdin = proc.StandardInput.BaseStream;
                     _stderrTask = Task.Run(() => DrainStderr(proc));

@@ -176,6 +176,17 @@ internal static class FfmpegModuleProbe
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--binary-input-proof")
+        {
+            using (var input = Console.OpenStandardInput())
+            using (var bytes = new MemoryStream())
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+            {
+                input.CopyTo(bytes);
+                Console.WriteLine(bytes.Length + ":" + BitConverter.ToString(hash.ComputeHash(bytes.ToArray())));
+            }
+            return 0;
+        }
         // Probe self as deliberately non-H264-capable PE, without launching UI.
         if (args.Length > 0 && args[0] == "-hide_banner")
         {
@@ -288,7 +299,46 @@ internal static class FfmpegModuleProbe
                 Assert(path == DirectoryPath() && Installed() && File.Exists(Path.Combine(path, "ffmpeg.exe")), "activation");
                 if (!string.IsNullOrEmpty(legacyVersion)) Assert(Directory.Exists(Path.Combine(root, "bin", "ffmpeg", legacyVersion)), "legacy previous preserved");
             });
-            Check("managed exact selected binary records MP4 and GIF", () => {
+            Check("binary stdin preserves exact PNG bytes under concurrent BOM starts and restores console encoding", () => {
+                var inputHelper = asm.GetType("Kiritori.Helpers.BinaryProcessInput", true);
+                var original = Console.InputEncoding;
+                try
+                {
+                    Console.InputEncoding = new System.Text.UTF8Encoding(true);
+                    byte[] png;
+                    using (var bitmap = new System.Drawing.Bitmap(13, 17))
+                    using (var stream = new MemoryStream())
+                    {
+                        using (var graphics = System.Drawing.Graphics.FromImage(bitmap)) graphics.Clear(System.Drawing.Color.Blue);
+                        bitmap.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
+                        png = stream.ToArray();
+                    }
+                    string expected;
+                    using (var hash = System.Security.Cryptography.SHA256.Create())
+                        expected = png.Length + ":" + BitConverter.ToString(hash.ComputeHash(png));
+                    var probeExe = Assembly.GetExecutingAssembly().Location;
+                    var tasks = Enumerable.Range(0, 4).Select(_ => Task.Run(() => {
+                        using (var child = new Process { StartInfo = new ProcessStartInfo(probeExe, "--binary-input-proof") {
+                            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true } })
+                        {
+                            Assert((bool)Call(inputHelper, "Start", child), "binary process start failed");
+                            child.StandardInput.BaseStream.Write(png, 0, png.Length);
+                            child.StandardInput.Close();
+                            var text = child.StandardOutput.ReadToEndAsync();
+                            if (!child.WaitForExit(10000)) { child.Kill(); throw new Exception("binary process timeout"); }
+                            Assert(child.ExitCode == 0 && text.GetAwaiter().GetResult().Trim() == expected, "binary input changed");
+                        }
+                    })).ToArray();
+                    Task.WaitAll(tasks);
+                    Assert(Console.InputEncoding.CodePage == 65001 && Console.InputEncoding.GetPreamble().Length == 3, "concurrent starts did not restore encoding");
+                    using (var missing = new Process { StartInfo = new ProcessStartInfo(Path.Combine(root, Guid.NewGuid().ToString("N") + ".exe")) {
+                        UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true } })
+                        ExpectFailure(() => Call(inputHelper, "Start", missing));
+                    Assert(Console.InputEncoding.CodePage == 65001 && Console.InputEncoding.GetPreamble().Length == 3, "failed start did not restore encoding");
+                }
+                finally { Console.InputEncoding = original; }
+            });
+            Check("managed exact selected binary records MP4 and GIF with original and BOM input encoding", () => {
                 string exe = Resolve();
                 Assert(exe == Path.Combine(DirectoryPath(), "ffmpeg.exe"), "wrong recorder selection");
                 using (var hash = System.Security.Cryptography.SHA256.Create())
@@ -296,42 +346,64 @@ internal static class FfmpegModuleProbe
                     Assert(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "") == (string)((IDictionary)Prop(Prop(Manifest, "Install"), "FileSha256"))["ffmpeg.exe"], "managed hash");
                 var recType = asm.GetType("Kiritori.Services.Recording.FfmpegPipeRecorder", true);
                 var optType = asm.GetType("Kiritori.Services.Recording.FfmpegPipeOptions", true);
-                foreach (var kind in new[] { "Mp4", "Gif" })
+                var originalEncoding = Console.InputEncoding;
+                try
                 {
-                    if (kind == "Gif" && retired == null) continue;
-                    var path = Path.Combine(root, "managed-proof." + kind.ToLowerInvariant());
-                    var opt = Activator.CreateInstance(optType);
-                    optType.GetField("OutputPath").SetValue(opt, path);
-                    optType.GetField("Width").SetValue(opt, 33);
-                    optType.GetField("Height").SetValue(opt, 31);
-                    optType.GetField("Fps").SetValue(opt, 10);
-                    optType.GetField("FfmpegPath").SetValue(opt, exe);
-                    var kindField = optType.GetField("Kind");
-                    kindField.SetValue(opt, Enum.Parse(kindField.FieldType, kind));
-                    using (var rec = (IDisposable)Activator.CreateInstance(recType, opt))
-                    using (var bitmap = new System.Drawing.Bitmap(33,31))
+                    foreach (var encodingLabel in new[] { "original", "utf8-bom" })
                     {
-                        using (var g = System.Drawing.Graphics.FromImage(bitmap)) g.Clear(System.Drawing.Color.Red);
-                        recType.GetMethod("Start").Invoke(rec, new object[] { null, null });
-                        recType.GetMethod("UpdateLatestFrame").Invoke(rec, new object[] { bitmap });
-                        WaitUi(() => (int)recType.GetField("_writtenFrames", All).GetValue(rec) >= 3);
-                        ((Task)recType.GetMethod("StopAsync").Invoke(rec, new object[] { 10000 })).GetAwaiter().GetResult();
-                    }
-                    Assert(new FileInfo(path).Length > 0, "recording empty");
-                    if (kind == "Mp4")
-                    {
-                        var bytes = File.ReadAllBytes(path);
-                        var text = System.Text.Encoding.ASCII.GetString(bytes);
-                        Assert(text.IndexOf("moov", StringComparison.Ordinal) >= 0 && text.IndexOf("moov", StringComparison.Ordinal) < text.IndexOf("mdat", StringComparison.Ordinal), "missing faststart");
-                    }
-                    var psi = new ProcessStartInfo(VerifierExe, "-hide_banner -xerror -i \"" + path + "\" -f null -") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
-                    using (var process = Process.Start(psi))
-                    {
-                        var output = process.StandardError.ReadToEndAsync();
-                        if (!process.WaitForExit(15000)) { process.Kill(); throw new Exception("decode timeout"); }
-                        Assert(process.ExitCode == 0 && output.GetAwaiter().GetResult().Contains(kind == "Mp4" ? "Video: h264" : "Video: gif"), "diagnostic decode failed");
+                        var expectedEncoding = encodingLabel == "original" ? originalEncoding : new System.Text.UTF8Encoding(true);
+                        Console.InputEncoding = expectedEncoding;
+                        Assert(Console.InputEncoding.GetPreamble().SequenceEqual(expectedEncoding.GetPreamble()), "test input preamble mismatch");
+                        foreach (var kind in new[] { "Mp4", "Gif" })
+                        {
+                            if (kind == "Gif" && retired == null) continue;
+                            var path = Path.Combine(root, "managed-proof-" + encodingLabel + "." + kind.ToLowerInvariant());
+                            var opt = Activator.CreateInstance(optType);
+                            optType.GetField("OutputPath").SetValue(opt, path);
+                            optType.GetField("Width").SetValue(opt, 33);
+                            optType.GetField("Height").SetValue(opt, 31);
+                            optType.GetField("Fps").SetValue(opt, 10);
+                            optType.GetField("FfmpegPath").SetValue(opt, exe);
+                            var kindField = optType.GetField("Kind");
+                            kindField.SetValue(opt, Enum.Parse(kindField.FieldType, kind));
+                            using (var rec = (IDisposable)Activator.CreateInstance(recType, opt))
+                            using (var bitmap = new System.Drawing.Bitmap(33,31))
+                            {
+                                using (var g = System.Drawing.Graphics.FromImage(bitmap)) g.Clear(System.Drawing.Color.Red);
+                                try
+                                {
+                                    recType.GetMethod("Start").Invoke(rec, new object[] { null, null });
+                                    Assert(Console.InputEncoding.CodePage == expectedEncoding.CodePage &&
+                                        Console.InputEncoding.GetPreamble().SequenceEqual(expectedEncoding.GetPreamble()), "console input encoding changed");
+                                    recType.GetMethod("UpdateLatestFrame").Invoke(rec, new object[] { bitmap });
+                                    WaitUi(() => (int)recType.GetField("_writtenFrames", All).GetValue(rec) >= 3);
+                                    ((Task)recType.GetMethod("StopAsync").Invoke(rec, new object[] { 10000 })).GetAwaiter().GetResult();
+                                }
+                                catch (Exception error)
+                                {
+                                    Console.Error.WriteLine("Recorder failure " + kind + " / " + encodingLabel + ": " + error.GetBaseException());
+                                    Console.Error.WriteLine(recType.GetField("_stderrBuf", All).GetValue(rec));
+                                    throw;
+                                }
+                            }
+                            Assert(new FileInfo(path).Length > 0, "recording empty");
+                            if (kind == "Mp4")
+                            {
+                                var bytes = File.ReadAllBytes(path);
+                                var text = System.Text.Encoding.ASCII.GetString(bytes);
+                                Assert(text.IndexOf("moov", StringComparison.Ordinal) >= 0 && text.IndexOf("moov", StringComparison.Ordinal) < text.IndexOf("mdat", StringComparison.Ordinal), "missing faststart");
+                            }
+                            var psi = new ProcessStartInfo(VerifierExe, "-hide_banner -xerror -i \"" + path + "\" -f null -") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+                            using (var process = Process.Start(psi))
+                            {
+                                var output = process.StandardError.ReadToEndAsync();
+                                if (!process.WaitForExit(15000)) { process.Kill(); throw new Exception("decode timeout"); }
+                                Assert(process.ExitCode == 0 && output.GetAwaiter().GetResult().Contains(kind == "Mp4" ? "Video: h264" : "Video: gif"), "diagnostic decode failed");
+                            }
+                        }
                     }
                 }
+                finally { Console.InputEncoding = originalEncoding; }
             });
             Check("hidden module UI refresh gate, verified card, modal progress and cancel state", () => RunHiddenUiLoop(() => CheckHiddenModuleUi(asm)));
             Check("locked state prevents uninstall without moving or deleting active bytes", () => {

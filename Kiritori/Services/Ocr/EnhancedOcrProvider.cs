@@ -108,7 +108,7 @@ namespace Kiritori.Services.Ocr
                             // Do not discover native libraries from arbitrary PATH entries.
                             proc.StartInfo.EnvironmentVariables["PATH"] = Environment.SystemDirectory;
                             proc.StartInfo.EnvironmentVariables["OMP_THREAD_LIMIT"] = "2";
-                            if (!proc.Start()) throw new IOException("Enhanced OCR worker could not start.");
+                            if (!BinaryProcessInput.Start(proc)) throw new IOException("Enhanced OCR worker could not start.");
                             try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
                             var stdout = Task.Run(() => ReadBounded(proc.StandardOutput, MaxOutput));
                             var stderr = Task.Run(() => ReadBounded(proc.StandardError, 4096));
