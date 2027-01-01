@@ -19,6 +19,6 @@ MSIX の作成方法は [Package Build ワークフロー](../.github/workflows/
 
 ## 配布用パッケージ
 
-[release.bat](../release.bat) は ZIP / Store 用のビルドスクリプトです。[Package Build ワークフロー](../.github/workflows/package.yml) は手動実行または v タグでパッケージを生成します。配布の公開操作とは別です。現在のソースではバージョン形式は 3 要素の数値です。
+[release.bat](../release.bat) は ZIP / Store 用のビルドスクリプトです。[Package Build ワークフロー](../.github/workflows/package.yml) は手動実行または v タグでパッケージを生成します。配布の公開操作とは別です。現在のソースではバージョン形式は 3 要素の数値（例: `1.8.0`）です。ブランチからワークフローを手動実行する場合は、この形式の `version` を明示してください。未指定の場合は参照名をバージョンとして解釈するため、通常のブランチ名では検証に失敗します。
 
 MSIX を作成する場合は Windows SDK と Windows Application Packaging Project のビルドツールも必要です。パッケージの生成とアプリの公開は分けて行います。
