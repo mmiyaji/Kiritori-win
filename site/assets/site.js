@@ -172,50 +172,27 @@
     markSection(sections.some(function (section) { return section.id === initialId; }) ? initialId : sectionInView());
   }
 
-  // Demo video: switch between the capture and live preview clips.
-  var video = document.getElementById('demo');
-  if (video) {
-    var demoDetails = video.closest('.demo-details');
-    if (demoDetails) demoDetails.addEventListener('toggle', function () {
-      if (!demoDetails.open) video.pause();
+  // Preserve the existing capture demo, pausing when its disclosure closes.
+  var captureDemo = document.getElementById('demo');
+  var demoDetails = captureDemo && captureDemo.closest('.demo-details');
+  if (demoDetails) demoDetails.addEventListener('toggle', function () {
+    if (!demoDetails.open) captureDemo.pause();
+  });
+
+  // Feature clips have separate native controls; only fetch a clip after its own play button.
+  document.querySelectorAll('[data-demo-play]').forEach(function (button) {
+    var video = document.getElementById(button.getAttribute('aria-controls'));
+    if (!video) return;
+    button.addEventListener('click', function () {
+      video.poster = button.querySelector('img').src;
+      video.src = video.getAttribute('data-src');
+      button.hidden = true;
+      video.hidden = false;
+      video.focus({ preventScroll: true });
+      var playing = video.play();
+      if (playing) playing.catch(function () { /* Native controls are ready for a retry. */ });
     });
-    var sizeTag = document.getElementById('video-size');
-    if (sizeTag) video.addEventListener('loadedmetadata', function () {
-      sizeTag.textContent = video.videoWidth + ' × ' + video.videoHeight;
-    });
-    var tabs = Array.prototype.slice.call(document.querySelectorAll('[data-demo]'));
-    var caption = document.getElementById('demo-caption');
-    var active = 'capture';
-    var select = function (tab) {
-      tabs.forEach(function (t) {
-        var on = t === tab;
-        t.setAttribute('aria-selected', String(on));
-        t.tabIndex = on ? 0 : -1;
-      });
-      var next = tab.getAttribute('data-demo');
-      if (caption) caption.innerHTML = tab.getAttribute('data-caption' + (english ? '-en' : ''));
-      if (next === active) return;
-      var base = next === 'live' ? 'kiritori_demo_live' : 'kiritori_demo';
-      var sources = video.querySelectorAll('source');
-      video.pause();
-      sources[0].src = 'assets/video/' + base + '.webm';
-      sources[1].src = 'assets/video/' + base + '.mp4';
-      video.poster = 'assets/video/demo-' + next + '-poster.jpg';
-      video.load();
-      active = next;
-    };
-    tabs.forEach(function (tab, i) {
-      tab.addEventListener('click', function () { select(tab); });
-      tab.addEventListener('keydown', function (e) {
-        var n;
-        if (e.key === 'ArrowRight') n = (i + 1) % tabs.length;
-        else if (e.key === 'ArrowLeft') n = (i - 1 + tabs.length) % tabs.length;
-        else return;
-        e.preventDefault(); select(tabs[n]); tabs[n].focus();
-      });
-    });
-    if (english && caption && tabs[0]) caption.innerHTML = tabs[0].getAttribute('data-caption-en');
-  }
+  });
 
   var year = document.getElementById('year');
   if (year) year.textContent = new Date().getFullYear();
