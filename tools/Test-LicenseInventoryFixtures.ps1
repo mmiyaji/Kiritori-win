@@ -1,9 +1,12 @@
 #requires -Version 5.1
 param(
     [Parameter(Mandatory=$true)][string]$AssetsPath,
-    [string]$SourceRoot = (Join-Path $PSScriptRoot '..')
+    [string]$SourceRoot
 )
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 can evaluate parameter defaults before $PSScriptRoot is available.
+if ([string]::IsNullOrWhiteSpace($SourceRoot)) { $SourceRoot = Join-Path $PSScriptRoot '..' }
+$SourceRoot = (Resolve-Path -LiteralPath $SourceRoot).Path
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $assets = Get-Content -LiteralPath $AssetsPath -Raw -Encoding UTF8 | ConvertFrom-Json
