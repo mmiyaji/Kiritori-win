@@ -13,6 +13,7 @@ using System.Text;
 using System.Windows.Forms;
 using CommunityToolkit.WinUI.Notifications;
 using Kiritori.Helpers;
+using Kiritori.Services.Logging;
 using Kiritori.Services.Notifications;
 using Kiritori.Services.Ocr;
 using Windows.UI.Notifications;
@@ -30,13 +31,6 @@ namespace Kiritori
             this.ResizeBegin += SnapWindow_ResizeBegin;
             this.ResizeEnd += SnapWindow_ResizeEnd;
             this.SizeChanged += SnapWindow_SizeChanged;
-
-            _resizeCommitTimer = new Timer { Interval = _resizeCommitDelayMs };
-            _resizeCommitTimer.Tick += (s, e) =>
-            {
-                _resizeCommitTimer.Stop();
-                CommitResizeToHighQuality();
-            };
 
             _resizeHooksSet = true;
         }
@@ -89,78 +83,165 @@ namespace Kiritori
 
         private void SnapWindow_SizeChanged(object sender, EventArgs e)
         {
-            if (_originalImage == null) return;
+            if (!_isResizeInteractive || _originalImage == null || _runtimeResourcesDisposed) return;
 
-            if (_isResizeInteractive)
-            {
-                // プレビュー：Bitmap 再生成はしない。PictureBox をウィンドウサイズに追随させるだけ
-                pictureBox1.Size = this.ClientSize;
-
-                // 現在の幅から一旦 _scale を更新（ゆがみは許容。確定時に正しい比率で再描画）
-                var targetScale = (float)this.ClientSize.Width / Math.Max(1, (float)GetEffectedBaseImage().Width);
-                _scale = Clamp(targetScale, MIN_SCALE, MAX_SCALE);
-                _zoomStep = (int)Math.Round((_scale - 1.0f) / STEP_LINEAR);
-
-                // 連続ドラッグでも「少し手を止めた瞬間」に高品質へ確定させられるようコマ送り
-                RestartResizeCommitTimer();
-            }
+            // Dock=Fill normally already follows the client; only correct a
+            // genuinely different size. Do not schedule any high-quality
+            // commit while either a native or manual resize is in progress.
+            if (pictureBox1.Size != ClientSize)
+                pictureBox1.Size = ClientSize;
         }
 
         private void SnapWindow_ResizeEnd(object sender, EventArgs e)
         {
-            if (_originalImage == null) return;
+            // A custom edge drag is finalized by MouseUp/capture loss, not by
+            // an incidental native size notification.
+            if (!_isResizing) FinishResizePreview();
+        }
+
+        private void FinishResizePreview()
+        {
+            if (!_isResizeInteractive) return;
             _isResizeInteractive = false;
-            _resizeCommitTimer.Stop();
-            CommitResizeToHighQuality();           // 終了時に必ず高品質で確定
-        }
+            ReleaseResizePreviewCache(restoreSource: true);
+            if (_originalImage == null || _runtimeResourcesDisposed || IsDisposed || Disposing) return;
+            if (_hasCompletedInitialShow && (!Visible || WindowState == FormWindowState.Minimized))
+            {
+                ((SnapViewportPictureBox)pictureBox1).SetInteractiveScaling(false);
+                return; // no hidden full-size commit; restore uses normal HQ paint
+            }
 
-        // ====== コミット処理（高品質再サンプル） ======
-        private void CommitResizeToHighQuality()
-        {
-            if (_originalImage == null) return;
-
-            // いまのウィンドウ幅・高さから最終スケールを決める
-            float targetScale = (float)this.ClientSize.Width / Math.Max(1, (float)GetEffectedBaseImage().Width);
-            _scale = Clamp(targetScale, MIN_SCALE, MAX_SCALE);
-            _zoomStep = (int)Math.Round((_scale - 1.0f) / STEP_LINEAR);
-
-            RefreshFromOriginalHiQ();
-
-            // 表示は新しいBitmapに切り替わったので、静止ビットマップは再利用可（破棄は任意）
-            // _originalStill は次回リサイズ用に保持してOK。メモリを気にするなら Dispose しても良い。
-        }
-
-        // ====== ヘルパー ======
-        private void RestartResizeCommitTimer()
-        {
-            if (_resizeCommitTimer == null) return;
-            _resizeCommitTimer.Stop();
-            _resizeCommitTimer.Interval = _resizeCommitDelayMs;
-            _resizeCommitTimer.Start();
+            // One final exact-size viewport render. Update keyboard zoom from
+            // the actual (possibly non-proportional or very small) viewport.
+            SyncZoomScaleFromViewport();
+            if (!TryQueueLargeResizeCommit()) RefreshFromOriginalHiQ();
         }
 
         private void BeginResizePreview()
         {
-            if (_originalImage == null) return;
+            if (_isResizeInteractive || _originalImage == null || _runtimeResourcesDisposed) return;
+            CancelPendingResizeCommit();
+            StopZoomAnimation(false);
+            var effectSource = GetEffectedBaseImage();
+            if (effectSource == null) return;
+
+            // Normal captured/loaded/effected bitmaps are already static.
+            // Avoid a duplicate full-resolution allocation on mouse-down.
+            Image previewSource = effectSource;
+            if (ImageAnimator.CanAnimate(effectSource))
+            {
+                EnsureOriginalStill();
+                previewSource = _originalStill ?? effectSource;
+            }
 
             _isResizeInteractive = true;
-            EnsureOriginalStill();
-            pictureBox1.SizeMode = PictureBoxSizeMode.StretchImage;
-
-            if (!ReferenceEquals(pictureBox1.Image, _originalStill))
+            ((SnapViewportPictureBox)pictureBox1).SetInteractiveScaling(true);
+            if (pictureBox1.SizeMode != PictureBoxSizeMode.StretchImage)
+                pictureBox1.SizeMode = PictureBoxSizeMode.StretchImage;
+            if (!ReferenceEquals(pictureBox1.Image, previewSource))
             {
                 var prev = pictureBox1.Image;
-                pictureBox1.Image = _originalStill;
+                pictureBox1.Image = previewSource;
                 if (prev != null &&
                     !ReferenceEquals(prev, _originalImage) &&
+                    !ReferenceEquals(prev, main_image) &&
                     !ReferenceEquals(prev, _originalStill) &&
                     !ReferenceEquals(prev, _processedImageCache))
                 {
                     try { prev.Dispose(); } catch { }
                 }
             }
+            PrepareResizePreviewCache(previewSource as Bitmap);
+            pictureBox1.Invalidate();
         }
 
+        // Size changes only the destination rectangle. For a large source,
+        // prepare a bounded premultiplied preview once, and keep the ordinary
+        // PictureBox/GDI+ paint and clip paths for every frame. This never
+        // replaces the original/effected image used by OCR/copy/export.
+        private const long ResizePreviewPixelLimit = 1024L * 1024;
+        private Bitmap _resizePreviewCache;
+        private Bitmap _resizePreviewSource;
+        private bool _resizePreviewIncludesAnnotations;
+        private bool HasCompositedResizePreview => _resizePreviewIncludesAnnotations &&
+            _resizePreviewCache != null && ReferenceEquals(pictureBox1.Image, _resizePreviewCache);
+
+        private void PrepareResizePreviewCache(Bitmap source)
+        {
+            ReleaseResizePreviewCache(restoreSource: true);
+            if (source == null || _annotationMode || _annotationDragging || _annotationPreview != null ||
+                ImageAnimator.CanAnimate(source) || (long)source.Width * source.Height <= 2 * ResizePreviewPixelLimit ||
+                (long)source.Width * source.Height > 16L * 1024 * 1024) return;
+
+            Bitmap composed = null, preview = null;
+            try
+            {
+                // A low-resolution raw cache with a separate mask could leak
+                // edge pixels through its sampling kernel. Bake committed
+                // annotations first, using the exact export composition. The
+                // normal annotation paint path is suppressed only while this
+                // already-annotated preview is actually displayed.
+                bool includesAnnotations = _annotations.Count != 0;
+                if (includesAnnotations) composed = CloneCurrentBitmapWithAnnotations(source);
+                var input = composed ?? source;
+                double scale = Math.Sqrt(ResizePreviewPixelLimit / ((double)input.Width * input.Height));
+                int width = Math.Max(1, (int)Math.Floor(input.Width * scale));
+                int height = Math.Max(1, (int)Math.Floor(input.Height * scale));
+                // Extreme one-pixel slivers can exceed the area cap when the
+                // short dimension is clamped up to one.
+                if ((long)width * height > ResizePreviewPixelLimit)
+                {
+                    if (width >= height) width = Math.Max(1, (int)(ResizePreviewPixelLimit / height));
+                    else height = Math.Max(1, (int)(ResizePreviewPixelLimit / width));
+                }
+                preview = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
+                using (var graphics = Graphics.FromImage(preview))
+                using (var edges = new ImageAttributes())
+                {
+                    edges.SetWrapMode(WrapMode.TileFlipXY);
+                    graphics.CompositingMode = CompositingMode.SourceCopy;
+                    graphics.CompositingQuality = CompositingQuality.HighSpeed;
+                    // Same fast sampler as the large interactive viewport.
+                    // Do not stall mouse-down with a second HQ resample.
+                    graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+                    graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                    graphics.DrawImage(input, new Rectangle(0, 0, width, height),
+                        0, 0, input.Width, input.Height, GraphicsUnit.Pixel, edges);
+                }
+                _resizePreviewSource = source;
+                _resizePreviewIncludesAnnotations = includesAnnotations;
+                _resizePreviewCache = preview;
+                preview = null;
+                pictureBox1.Image = _resizePreviewCache;
+            }
+            catch (Exception ex) when (ex is OutOfMemoryException || ex is ArgumentException ||
+                ex is System.Runtime.InteropServices.ExternalException)
+            {
+                ReleaseResizePreviewCache(restoreSource: true);
+                Log.Warn("Resize preview cache unavailable; using the original display.", "SnapWindow");
+            }
+            finally
+            {
+                preview?.Dispose();
+                composed?.Dispose();
+            }
+        }
+
+        private void ReleaseResizePreviewCache(bool restoreSource)
+        {
+            var preview = _resizePreviewCache;
+            var source = _resizePreviewSource;
+            _resizePreviewCache = null;
+            _resizePreviewSource = null;
+            _resizePreviewIncludesAnnotations = false;
+            if (preview == null) return;
+
+            // Detach before disposal. Do not reassign after an image was
+            // replaced by another operation or the window was disposed.
+            if (pictureBox1 != null && !pictureBox1.IsDisposed && ReferenceEquals(pictureBox1.Image, preview))
+                pictureBox1.Image = restoreSource ? source : null;
+            preview.Dispose();
+        }
         private void EnsureOriginalStill()
         {
             if (_originalImage == null) return;

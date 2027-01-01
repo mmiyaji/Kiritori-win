@@ -32,6 +32,10 @@ jobs:
         shell: pwsh
         run: nuget restore Kiritori.sln
 
+      - name: Restore x64 test project
+        shell: pwsh
+        run: dotnet restore Kiritori.Tests/Kiritori.Tests.csproj -p:Platform=x64
+
       - name: Build application
         shell: pwsh
         run: >
@@ -47,6 +51,7 @@ jobs:
         run: >
           dotnet test Kiritori.Tests\Kiritori.Tests.csproj
           --configuration Release
+          -p:Platform=x64
           --no-restore
           --settings Kiritori.Tests\c1.runsettings
           --collect "XPlat Code Coverage"

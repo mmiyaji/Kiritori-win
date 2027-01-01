@@ -12,8 +12,12 @@ namespace Kiritori
         private sealed class CapturePostActionOption
         {
             public CapturePostActionPreset Preset { get; set; }
-            public string Label { get; set; }
-            public string Summary { get; set; }
+            public string LabelKey { get; set; }
+            public string LabelFallback { get; set; }
+            public string SummaryKey { get; set; }
+            public string SummaryFallback { get; set; }
+            public string Label => SR.T(LabelKey, LabelFallback);
+            public string Summary => SR.T(SummaryKey, SummaryFallback);
             public override string ToString() { return Label; }
         }
 
@@ -27,8 +31,10 @@ namespace Kiritori
             return new CapturePostActionOption
             {
                 Preset = preset,
-                Label = SR.T(labelKey, labelFallback),
-                Summary = SR.T(summaryKey, summaryFallback)
+                LabelKey = labelKey,
+                LabelFallback = labelFallback,
+                SummaryKey = summaryKey,
+                SummaryFallback = summaryFallback
             };
         }
 
@@ -60,29 +66,28 @@ namespace Kiritori
             if (grpAppSettings == null) return;
 
             grpPostCaptureActions = NewGroup(SR.T("PostCapture.Group", "After capture"));
-            grpPostCaptureActions.Margin = new Padding(0, 8, 0, 0);
 
             var grid = NewGrid(3, 2);
-            labelPostCapturePreset = NewRightLabel(SR.T("PostCapture.Preset", "Preset"));
+            labelPostCapturePreset = NewSettingLabel(SR.T("PostCapture.Preset", "Preset"));
             cmbPostCapturePreset = new ComboBox
             {
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 Dock = DockStyle.Fill
             };
-            labelPostCaptureSaveFolder = NewRightLabel(SR.T("PostCapture.SaveFolder", "Save folder"));
+            labelPostCaptureSaveFolder = NewSettingLabel(SR.T("PostCapture.SaveFolder", "Save folder"));
             txtPostCaptureSaveFolder = new TextBox
             {
                 ReadOnly = true,
                 Dock = DockStyle.Fill,
                 Width = 300
             };
-            btnPostCaptureBrowseFolder = new Button
+            btnPostCaptureBrowseFolder = new SettingsActionButton
             {
                 Text = SR.T("Button.Browse", "Browse"),
                 AutoSize = true,
                 Margin = new Padding(8, 0, 0, 0)
             };
-            btnPostCaptureClearFolder = new Button
+            btnPostCaptureClearFolder = new SettingsActionButton
             {
                 Text = SR.T("Button.Clear", "Clear"),
                 AutoSize = true,
@@ -93,19 +98,10 @@ namespace Kiritori
                 AutoSize = true,
                 Dock = DockStyle.Fill,
                 MaximumSize = new Size(420, 0),
-                ForeColor = SystemColors.GrayText,
+                ForeColor = SettingsPalette.Muted,
                 Margin = new Padding(0, 2, 0, 0)
             };
-            var folderFlow = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                AutoSize = true,
-                WrapContents = false,
-                Margin = new Padding(0)
-            };
-            folderFlow.Controls.Add(txtPostCaptureSaveFolder);
-            folderFlow.Controls.Add(btnPostCaptureBrowseFolder);
-            folderFlow.Controls.Add(btnPostCaptureClearFolder);
+            var folderFlow = PackFieldActions(txtPostCaptureSaveFolder, btnPostCaptureBrowseFolder, btnPostCaptureClearFolder);
 
             grid.Controls.Add(labelPostCapturePreset, 0, 0);
             grid.Controls.Add(cmbPostCapturePreset, 1, 0);
@@ -114,21 +110,7 @@ namespace Kiritori
             grid.Controls.Add(labelPostCaptureHelp, 1, 2);
             grpPostCaptureActions.Controls.Add(grid);
 
-            var stack = grpAppSettings.Parent as TableLayoutPanel;
-            if (stack != null)
-            {
-                stack.SuspendLayout();
-                stack.Controls.Add(grpPostCaptureActions, 0, 1);
-                if (grpHotkey != null)
-                    stack.SetRow(grpHotkey, 2);
-                stack.ResumeLayout(true);
-            }
-            else
-            {
-                tabGeneral.Controls.Add(grpPostCaptureActions);
-                grpPostCaptureActions.Dock = DockStyle.Top;
-                grpPostCaptureActions.BringToFront();
-            }
+            _captureStack.Controls.Add(grpPostCaptureActions, 0, 1);
 
             PopulateCapturePostActionPresetCombo();
             cmbPostCapturePreset.SelectedIndexChanged += (s, e) =>
@@ -171,10 +153,27 @@ namespace Kiritori
             if (cmbPostCapturePreset == null) return;
 
             cmbPostCapturePreset.BeginUpdate();
-            cmbPostCapturePreset.Items.Clear();
-            foreach (var option in _capturePostActionOptions)
-                cmbPostCapturePreset.Items.Add(option);
-            cmbPostCapturePreset.EndUpdate();
+            try
+            {
+                cmbPostCapturePreset.Items.Clear();
+                foreach (var option in _capturePostActionOptions)
+                    cmbPostCapturePreset.Items.Add(option);
+            }
+            finally { cmbPostCapturePreset.EndUpdate(); }
+        }
+
+        // Called under the prepared-page refresh's _loadingUi guard. ComboBox
+        // caches its displayed text even when an option's ToString changes.
+        private void RefreshCapturePostActionTexts()
+        {
+            if (grpPostCaptureActions == null || grpPostCaptureActions.IsDisposed) return;
+            grpPostCaptureActions.Text = SR.T("PostCapture.Group", "After capture");
+            labelPostCapturePreset.Text = SR.T("PostCapture.Preset", "Preset");
+            labelPostCaptureSaveFolder.Text = SR.T("PostCapture.SaveFolder", "Save folder");
+            btnPostCaptureBrowseFolder.Text = SR.T("Button.Browse", "Browse");
+            btnPostCaptureClearFolder.Text = SR.T("Button.Clear", "Clear");
+            PopulateCapturePostActionPresetCombo();
+            RestoreCapturePostActionPresetSelection();
         }
 
         private void RestoreCapturePostActionPresetSelection()

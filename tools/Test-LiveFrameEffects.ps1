@@ -1,19 +1,29 @@
-param(
+﻿param(
     [string]$AssemblyPath = "$PSScriptRoot\..\Kiritori\bin\x64\Release\Kiritori.exe",
     [string]$FfmpegPath = (Get-Command ffmpeg.exe -ErrorAction Stop).Source,
-    [string]$OutputDirectory = "$PSScriptRoot\..\Kiritori.Tests\TestResults\LiveFrameEffects"
+    [string]$VerifierPath,
+    [string]$OutputDirectory = (Join-Path "$PSScriptRoot\..\Kiritori.Tests\TestResults" ("LiveFrameEffects-" + [Guid]::NewGuid().ToString("N")))
 )
 
 # Run with Windows PowerShell -STA after building Release/x64 (.NET Framework 4.8).
 $ErrorActionPreference = 'Stop'
+$env:KIRITORI_PORTABLE = '1'
+if ([string]::IsNullOrWhiteSpace($VerifierPath)) { $VerifierPath = $FfmpegPath }
+$VerifierPath = (Resolve-Path -LiteralPath $VerifierPath).Path
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
+$logOptions = [Activator]::CreateInstance($assembly.GetType('Kiritori.Services.Logging.LoggerOptions',$true))
+$logOptions.Enabled=$false; $logOptions.WriteToFile=$false; $logOptions.WriteToDebug=$false
+$assembly.GetType('Kiritori.Services.Logging.Log',$true).GetMethod('Configure').Invoke($null,[object[]]@($logOptions)) | Out-Null
 $flags = [Reflection.BindingFlags]'Instance,Public,NonPublic'
 $windowType = $assembly.GetType('Kiritori.Views.LiveCapture.LivePreviewWindow', $true)
 $eventType = $assembly.GetType('Kiritori.Views.LiveCapture.LiveCaptureFrameEventArgs', $true)
 $optionsType = $assembly.GetType('Kiritori.Services.Recording.FfmpegPipeOptions', $true)
 $recorderType = $assembly.GetType('Kiritori.Services.Recording.FfmpegPipeRecorder', $true)
+if ((Test-Path -LiteralPath $OutputDirectory) -and @(Get-ChildItem -LiteralPath $OutputDirectory -Force).Count -gt 0) {
+    throw 'Live frame effects proof requires an empty output directory.'
+}
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
 
@@ -25,6 +35,23 @@ function Get-Field($instance, $name) {
 }
 function Assert-True($condition, $message) {
     if (-not $condition) { throw $message }
+}
+function Decode-FirstFrame($videoPath, $decodedPath) {
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $VerifierPath
+    $start.Arguments = '-hide_banner -loglevel info -y -i "{0}" -frames:v 1 "{1}"' -f $videoPath, $decodedPath
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardError = $true
+    $decoder = [Diagnostics.Process]::Start($start)
+    try {
+        $log = $decoder.StandardError.ReadToEnd()
+        $decoder.WaitForExit()
+        Assert-True ($decoder.ExitCode -eq 0) "Could not decode '$videoPath' (exit $($decoder.ExitCode)):$log"
+        return $log
+    } finally {
+        $decoder.Dispose()
+    }
 }
 function Assert-Image($image, $effect, [bool]$encoded = $false) {
     $pixel = $image.GetPixel(24, 24)
@@ -64,6 +91,7 @@ foreach ($effect in @('Mosaic', 'Sepia', 'Grayscale')) {
         $queueField.SetValue($window, $queue)
         $clock = $windowType.GetField('_gifClock', $flags).GetValue($window)
         $clock.Restart()
+        Set-Field $window '_gifLastMs' ([long]0)
         $options = [Activator]::CreateInstance($optionsType)
         $videoPath = Join-Path $OutputDirectory "$effect.mp4"
         Set-Field $options 'OutputPath' $videoPath
@@ -109,9 +137,8 @@ foreach ($effect in @('Mosaic', 'Sepia', 'Grayscale')) {
         $recorder.StopAsync(5000).GetAwaiter().GetResult() | Out-Null
         Set-Field $window '_rec' $null
         Assert-True ((Get-Item -LiteralPath $videoPath).Length -gt 0) 'Video was not saved'
-        $decodedPath = Join-Path $OutputDirectory "$effect-decoded.png"
-        & $FfmpegPath -hide_banner -loglevel error -y -i $videoPath -frames:v 1 $decodedPath
-        Assert-True ($LASTEXITCODE -eq 0) 'Recorded video could not be decoded'
+        $decodedPath = Join-Path $OutputDirectory "$effect-decoded.bmp"
+        Decode-FirstFrame $videoPath $decodedPath | Out-Null
         $decoded = [Drawing.Bitmap]::FromFile($decodedPath)
         try { Assert-Image $decoded $effect $true } finally { $decoded.Dispose() }
         Set-Field $window '_paused' $true
@@ -150,4 +177,70 @@ foreach ($effect in @('Mosaic', 'Sepia', 'Grayscale')) {
         $window.Close()
         $window.Dispose()
     }
+}
+
+# Exercise the same recorder startup as the menu, then deliver a bitmap and decode the result.
+$settings = $assembly.GetType('Kiritori.Properties.Settings', $true).GetProperty('Default',
+    [Reflection.BindingFlags]'Static,Public,NonPublic').GetValue($null)
+$originalFfmpegPath = $settings.FfmpegPath
+try {
+    $settings.FfmpegPath = (Resolve-Path -LiteralPath $FfmpegPath).Path
+    foreach ($case in @(
+        @{ Name = 'PhysicalDpi175'; Physical = $true; Width = 300; Height = 200; Fps = 15 },
+        @{ Name = 'OddUnlimited'; Physical = $false; Width = 301; Height = 199; Fps = 0 }
+    )) {
+        $window = [Activator]::CreateInstance($windowType)
+        $recorder = $null
+        $source = New-Object Drawing.Bitmap ($case.Width),($case.Height)
+        try {
+            $window.CaptureRect = New-Object Drawing.Rectangle 0,0,171,114
+            if ($case.Physical) {
+                $window.SourceRectPhysical = New-Object Drawing.Rectangle 0,0,300,200
+            }
+            $graphics = [Drawing.Graphics]::FromImage($source)
+            try { $graphics.Clear([Drawing.Color]::Red) } finally { $graphics.Dispose() }
+            $frameArrived = $windowType.GetMethod('OnFrameArrived', $flags)
+            $frameCtor = $eventType.GetConstructor([type[]]@([Drawing.Bitmap], [bool]))
+            $frame = $frameCtor.Invoke([object[]]@($source.PSObject.BaseObject, $false))
+            # Recorder startup now requires a current validated seed, not
+            # geometry alone. Both cases deliver the actual synthetic frame;
+            # the odd case still has no explicit physical rectangle.
+            Set-Field $window '_maxFps' 0
+            $frameArrived.Invoke($window, [object[]]@($frame)) | Out-Null
+            Set-Field $window '_maxFps' $case.Fps
+            $videoPath = Join-Path $OutputDirectory "$($case.Name).mp4"
+            Assert-True (-not (Test-Path -LiteralPath $videoPath)) 'Unexpected existing video output'
+            $locator = $assembly.GetType('Kiritori.Services.Recording.FfmpegLocator',$true)
+            $resolved = $locator.GetMethod('Resolve',[Reflection.BindingFlags]'Public,Static').Invoke($null,[object[]]@($false,$null))
+            Assert-True ($resolved -eq $settings.FfmpegPath) 'Configured FFmpeg did not pass capability verification.'
+            $windowType.GetMethod('StartRecordingMp4', $flags).Invoke($window, [object[]]@($videoPath.PSObject.BaseObject,$resolved)) | Out-Null
+            $recorder = Get-Field $window '_rec'
+            Start-Sleep -Milliseconds 150
+            $frameArrived.Invoke($window, [object[]]@($frame)) | Out-Null
+            Start-Sleep -Milliseconds 500
+            $recorder.StopAsync(5000).GetAwaiter().GetResult() | Out-Null
+            Set-Field $window '_rec' $null
+
+            $expectedFps = if ($case.Fps -gt 0) { $case.Fps } else { 30 }
+            $decodedPath = Join-Path $OutputDirectory "$($case.Name)-decoded.bmp"
+            $ffmpegLog = Decode-FirstFrame $videoPath $decodedPath
+            Assert-True ($ffmpegLog -match "Video: h264.*\b$expectedFps fps") "Unexpected MP4 frame rate for $($case.Name)"
+            $decoded = [Drawing.Bitmap]::FromFile($decodedPath)
+            try {
+                $expectedWidth = $case.Width + $case.Width % 2
+                $expectedHeight = $case.Height + $case.Height % 2
+                Assert-True ($decoded.Width -eq $expectedWidth -and $decoded.Height -eq $expectedHeight) "Unexpected MP4 size for $($case.Name)"
+                $pixel = $decoded.GetPixel(($case.Width - 4), ($case.Height - 4))
+                Assert-True ($pixel.R -gt 200 -and $pixel.G -lt 50 -and $pixel.B -lt 50) "Capture pixels missing from $($case.Name) MP4"
+            } finally { $decoded.Dispose() }
+            Write-Output ("PASS: {0} encoded MP4 at {1}x{2}, {3} fps" -f $case.Name, $expectedWidth, $expectedHeight, $expectedFps)
+        } finally {
+            if ($recorder) { $recorder.Dispose() }
+            $source.Dispose()
+            $window.Close()
+            $window.Dispose()
+        }
+    }
+} finally {
+    $settings.FfmpegPath = $originalFfmpegPath
 }

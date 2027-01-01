@@ -79,7 +79,7 @@ namespace Kiritori
         {
             this.components = new System.ComponentModel.Container();
             System.ComponentModel.ComponentResourceManager resources = new System.ComponentModel.ComponentResourceManager(typeof(SnapWindow));
-            this.pictureBox1 = new PictureBox();
+            this.pictureBox1 = new SnapViewportPictureBox();
             this.rightContextMenuStrip = new ContextMenuStrip(this.components);
             this.newCaptureParentMenu = new ToolStripMenuItem();
             this.fileParentMenu = new ToolStripMenuItem();
@@ -560,7 +560,7 @@ namespace Kiritori
             this.Controls.Add(this.pictureBox1);
             this.Cursor = Cursors.Hand;
             this.FormBorderStyle = FormBorderStyle.None;
-            this.Icon = ((System.Drawing.Icon)(resources.GetObject("$this.Icon")));
+            this.Icon = ((System.Drawing.Icon)(resources.GetObject("$this.Icon", System.Globalization.CultureInfo.InvariantCulture)));
             this.MaximizeBox = false;
             this.MinimizeBox = false;
             this.Name = "SnapWindow";

@@ -7,7 +7,7 @@
 ## 単体テスト
 
 ```powershell
-dotnet test Kiritori.Tests\Kiritori.Tests.csproj --configuration Release
+dotnet test Kiritori.Tests\Kiritori.Tests.csproj --configuration Release -p:Platform=x64
 ```
 
 ## ライブキャプチャの回帰テスト
@@ -46,3 +46,13 @@ Web サイトのナビゲーション状態は、Node.js で次のコマンド�
 ```powershell
 node scripts/test-site-navigation.mjs
 ```
+
+
+## リリース確認
+
+`tools/Build-Release.ps1` の `-Verification Full` は通常のビルドに加え、配布ファイル、言語、FFmpeg、ライセンス、更新・復元の関連テストを実施します。公開前にテスト専用 Windows プロファイルで以下も別途確認します。
+
+- 旧版からの更新と更新失敗時の復元、Beta から正式版への更新。
+- オプションの各モジュールの公開URLからの明示的なダウンロード、整合性検証、認識・キャンセル・更新・削除。
+- Store パッケージのインストール、更新、アンインストール、既存スタンドアロン版との共存。
+- 実画面のキャプチャ、文字選択、注釈、履歴、ライト／ダーク、DPI、GPU／互換方式。

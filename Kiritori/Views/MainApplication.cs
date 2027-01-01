@@ -1,4 +1,4 @@
-﻿using Kiritori.Properties;
+using Kiritori.Properties;
 using Kiritori.Helpers;
 using Kiritori.Services.Logging;
 using Kiritori.Services.Ocr;
@@ -28,6 +28,18 @@ namespace Kiritori
         private const int WM_DPICHANGED = 0x02E0;
         private ScreenWindow s;
         private int _screenOpenGate = 0;
+        private DateTime _managedUpdateNoticeAt;
+        internal bool HasManagedUpdateCaptureWork
+        {
+            get
+            {
+                if (Volatile.Read(ref _screenOpenGate) != 0) return true;
+                // The history index normally saves synchronously. If a prior
+                // write failed, retry it before allowing an OS-owned restart.
+                if (_historyDirty) SaveHistoryIfDirty();
+                return _historyDirty;
+            }
+        }
         private readonly AppStartupOptions _opt;
         private static readonly string HistoryTempDir = Path.Combine(Path.GetTempPath(), "Kiritori", "History");
         private static readonly string HistoryIndexPath = Path.Combine(HistoryTempDir, "history.index.tsv");
@@ -58,12 +70,24 @@ namespace Kiritori
         private const int MOD_WIN = 0x0008; // 使うなら
         private const int MOD_NOREPEAT = 0x4000; // チャタリング対策
         private bool _historyDirty = false;
-        private int  _historyDirtyCount = 0;
+        private int _committedHistoryLimit;
+        private bool _historyLoaded;
+        private List<string> _unresolvedHistoryIndexRows;
+        internal bool HasProtectedHistory => GetHistoryEntriesSnapshot().Any(e => e.RetentionProtected);
+        private int _historyStopping;
+        private readonly CancellationTokenSource _historyShutdownCancellation = new CancellationTokenSource();
+        private bool HistoryStopping => Volatile.Read(ref _historyStopping) != 0;
+        private HistoryWorkQueue<HistoryEntry> _historyOcrQueue, _historyTrayThumbQueue;
+        private HashSet<string> _pendingOwnedHistoryDeletes;
+        internal int CommittedHistoryLimit => _committedHistoryLimit;
 
         internal MainApplication(AppStartupOptions opt = null)
         {
             _opt = opt ?? new AppStartupOptions();
+            _committedHistoryLimit = Math.Max(0, Properties.Settings.Default.HistoryLimit);
             InitializeComponent();
+            UiFont.Bind(this, 9f);
+            UiFont.Bind(trayContextMenuStrip, 9f);
             notifyIcon1.Icon = Properties.Resources.AppIcon;
             this.Icon = Properties.Resources.AppIcon;
             // hotKey = new HotKey(MOD_KEY.CONTROL | MOD_KEY.SHIFT, Keys.D5);
@@ -73,6 +97,7 @@ namespace Kiritori
                 try
                 {
                     Log.Debug("HandleCreated: registering hotkeys", "Hotkey");
+                    _lastCapSpec = _lastOcrSpec = _lastLiveSpec = _lastFixedSpec = null;
                     ReloadHotkeysFromSettings();
                 }
                 catch (Exception ex)
@@ -89,6 +114,8 @@ namespace Kiritori
             ApplyTrayLocalization();
             SR.CultureChanged += () =>
             {
+                UiFont.RefreshTree(this);
+                UiFont.RefreshTree(trayContextMenuStrip);
                 Localizer.Apply(this);
                 ApplyTrayLocalization();
             };
@@ -100,18 +127,12 @@ namespace Kiritori
             {
                 _bootTimer.Enabled = false;
                 await EnsureStartupAsync();
+                if (HistoryStopping || IsDisposed || Disposing) return;
                 try
                 {
                     Directory.CreateDirectory(HistoryTempDir);
-                    LoadHistoryFromIndex();           // インデックスからメニュー復元
-                    PruneHistoryFilesBeyondLimit();   // 上限超過や孤児ファイルを削除
-                    Kiritori.Services.History.HistoryBridge.SetProvider(() => GetHistoryEntriesSnapshot());
+                    EnsureHistoryLoaded();
                     HistoryBridge.RaiseChanged(this);
-                    HistoryBridge.HistoryChanged += (s3, e3) =>
-                    {
-                        var snap = HistoryBridge.GetSnapshot();
-                        PrefForm.InstanceIfOpen?.SetupHistoryTabIfNeededAndShow(snap);
-                    };
                 }
                 catch (Exception ex)
                 {
@@ -140,25 +161,16 @@ namespace Kiritori
                         this.HandleCreated += handler;
                     }
                 }
-                else if (e.PropertyName == nameof(Properties.Settings.Default.HistoryLimit))
-                {
-                    int limit = Properties.Settings.Default.HistoryLimit;
-                    if (limit <= 0)
-                    {
-                        ClearHistoryMenu();
-                        PruneHistoryFilesBeyondLimit();
-                        // SaveHistoryToIndex(); // 必要ならindexも更新
-                    }
-                    else
-                    {
-                        // 上限を増減したら読み直して数を合わせる
-                        ClearHistoryMenu();
-                        LoadHistoryFromIndex();                 // limitに従って読み込む（既存）
-                        PruneHistoryFilesBeyondLimit();         // 余剰ファイルを削る
-                    }
-                }
             };
-            this.historyToolStripMenuItem.DropDownOpening += (_, __) => SaveHistoryIfDirty();
+            this.historyToolStripMenuItem.DropDownOpening += (_, __) => { if (EnsureHistoryLoaded()) { SaveHistoryIfDirty(); QueueTrayHistoryThumbnails(); } };
+            this.historyToolStripMenuItem.DropDownClosed += (_, __) => _historyTrayThumbQueue?.ClearPending();
+            HistoryBridge.SetProvider(() => GetHistoryEntriesSnapshot());
+            HistoryBridge.HistoryChanged += (sender, args) =>
+            {
+                var pref = PrefForm.InstanceIfOpen;
+                if (pref != null && !pref.ReceivesHistoryChanges)
+                    pref.SetupHistoryTabIfNeededAndShow(HistoryBridge.GetSnapshot());
+            };
             Kiritori.Services.History.HistoryBridge.RegisterMain(this);
             Kiritori.Services.History.HistoryBridge.RegisterUiContext(SynchronizationContext.Current);
             this.HandleCreated += (_, __) =>
@@ -175,15 +187,6 @@ namespace Kiritori
                 if (tsi is ToolStripMenuItem mi && mi.Tag is HistoryEntry he) list.Add(he);
             return list;
         }
-        private void NotifyPrefFormHistoryChanged()
-        {
-            var pref = PrefForm.InstanceIfOpen;
-            if (pref != null)
-            {
-                var snap = Kiritori.Services.History.HistoryBridge.GetSnapshot();
-                pref.SetupHistoryTabIfNeededAndShow(snap);
-            }
-        }
         private static string HistoryKey(HistoryEntry he)
         {
             if (he == null) return "";
@@ -193,24 +196,22 @@ namespace Kiritori
         }
         public void RefreshHistoryMenuText(HistoryEntry entry)
         {
-            if (entry == null) return;
-            foreach (ToolStripItem tsi in historyToolStripMenuItem.DropDownItems)
-            {
-                if (tsi is ToolStripMenuItem mi && ReferenceEquals(mi.Tag, entry))
-                {
-                    mi.Text = FormatHistoryText(
-                        path: (!string.IsNullOrEmpty(entry.Path) ? entry.Path : null),
-                        method: entry.Method,
-                        res: entry.Resolution,
-                        loadedAt: entry.LoadedAt,
-                        description: entry.Description
-                    );
-                    mi.AutoToolTip = !string.IsNullOrEmpty(entry.Path);
-                    mi.ToolTipText = entry.Path;
-                    break;
-                }
-            }
-            MarkHistoryDirty();
+            if (HistoryStopping || IsDisposed || Disposing || entry == null) return;
+            UpdateHistoryRow(entry); // reference check and single change notification
+        }
+
+        internal bool TryApplyManualHistoryOcrResult(HistoryEntry entry, string text)
+        {
+            if (HistoryStopping || IsDisposed || Disposing || entry == null ||
+                string.IsNullOrWhiteSpace(text) || FindHistoryMenuItem(entry) == null ||
+                !File.Exists(entry.Path)) return false;
+
+            // Only a live entry may receive a delayed manual OCR result.
+            // UI-thread ownership makes the reference check and mutation atomic
+            // with respect to retention, deletion and shutdown.
+            entry.Description = text;
+            UpdateHistoryRow(entry);
+            return true;
         }
 
         protected override void WndProc(ref Message m)
@@ -334,6 +335,8 @@ namespace Kiritori
         }
         private void Application_ApplicationExit(object sender, EventArgs e)
         {
+            // Fallback for exit paths that have not closed/disposed this form.
+            StopHistoryWorkAndCommit();
             try
             {
                 if (notifyIcon1 == null) return;
@@ -341,15 +344,44 @@ namespace Kiritori
                 if (notifyIcon1 != null) notifyIcon1.Dispose();
                 if (this.Icon != null) this.Icon.Dispose();
 
-                UnregisterHotKey(this.Handle, HOTKEY_ID_CAPTURE);
-                UnregisterHotKey(this.Handle, HOTKEY_ID_OCR);
-                UnregisterHotKey(this.Handle, HOTKEY_ID_LIVE);
-                UnregisterHotKey(this.Handle, HOTKEY_ID_FIXED);
-                SaveHistoryToIndex();
+                if (IsHandleCreated)
+                {
+                    UnregisterHotKey(this.Handle, HOTKEY_ID_CAPTURE);
+                    UnregisterHotKey(this.Handle, HOTKEY_ID_OCR);
+                    UnregisterHotKey(this.Handle, HOTKEY_ID_LIVE);
+                    UnregisterHotKey(this.Handle, HOTKEY_ID_FIXED);
+                }
             }
             catch { }
         }
 
+
+        // Runs on the owner UI thread before disposing the tray/menu. Do not
+        // wait for a background OCR or thumbnail callback; the latter is an
+        // asynchronous, cancelable handoff, and OCR rejects late results.
+        private void StopHistoryWorkAndCommit()
+        {
+            if (Interlocked.Exchange(ref _historyStopping, 1) != 0) return;
+            _bootTimer?.Stop();
+            _historyOcrQueue?.Dispose();
+            _historyTrayThumbQueue?.Dispose();
+            _historyShutdownCancellation?.Cancel();
+            if (_historyLoaded && !IsDisposed && historyToolStripMenuItem != null && !historyToolStripMenuItem.IsDisposed)
+                SaveHistoryIfDirty();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            StopHistoryWorkAndCommit();
+            base.OnFormClosed(e);
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            // Normal handle recreation (e.g. styling/DPI) is not shutdown.
+            if (!RecreatingHandle && (Disposing || IsDisposed)) StopHistoryWorkAndCommit();
+            base.OnHandleDestroyed(e);
+        }
 
         private void exitToolStripMenuItem_Click(object sender, EventArgs e)
         {
@@ -370,8 +402,23 @@ namespace Kiritori
             this.openScreenLive();
         }
 
+        private bool BlockCaptureDuringManagedUpdate()
+        {
+            if (!Services.Updates.ManagedUpdateGate.Shared.IsActive) return false;
+            var now = DateTime.UtcNow;
+            if ((now - _managedUpdateNoticeAt).TotalSeconds >= 3)
+            {
+                _managedUpdateNoticeAt = now;
+                try { notifyIcon1?.ShowBalloonTip(2000, "Kiritori",
+                    SR.T("Update.WorkBlocked", "An application update is in progress. Try again afterwards."),
+                    ToolTipIcon.Info); } catch (InvalidOperationException) { }
+            }
+            return true;
+        }
+
         public void openScreen()
         {
+            if (BlockCaptureDuringManagedUpdate()) return;
             if (Interlocked.Exchange(ref _screenOpenGate, 1) == 1)
             {
                 Log.Debug("openScreen: busy -> ignored", "Hotkey");
@@ -395,6 +442,7 @@ namespace Kiritori
         }
         public void openScreenOCR()
         {
+            if (BlockCaptureDuringManagedUpdate()) return;
             if (Interlocked.Exchange(ref _screenOpenGate, 1) == 1)
             {
                 Log.Debug("openScreenOCR: busy -> ignored", "Hotkey");
@@ -418,6 +466,7 @@ namespace Kiritori
         }
         public void openScreenLive()
         {
+            if (BlockCaptureDuringManagedUpdate()) return;
             if (Interlocked.Exchange(ref _screenOpenGate, 1) == 1)
             {
                 Log.Debug("openScreenLive: busy -> ignored", "Hotkey");
@@ -441,6 +490,7 @@ namespace Kiritori
         }
         public void openScreenFixed()
         {
+            if (BlockCaptureDuringManagedUpdate()) return;
             if (Interlocked.Exchange(ref _screenOpenGate, 1) == 1)
             {
                 Log.Debug("openScreenFixed: busy -> ignored", "Hotkey");
@@ -479,6 +529,7 @@ namespace Kiritori
         }
         public void openImage(String path = null)
         {
+            if (BlockCaptureDuringManagedUpdate()) return;
             if (s == null)
             {
                 s = new ScreenWindow(this);
@@ -500,29 +551,23 @@ namespace Kiritori
                 // 1) 画像そのもの
                 if (Clipboard.ContainsImage())
                 {
-                    var img = Clipboard.GetImage();
-                    if (img != null)
+                    using (var img = Clipboard.GetImage())
                     {
-                        Directory.CreateDirectory(HistoryTempDir);
-                        string path = Path.Combine(HistoryTempDir, $"{DateTime.Now:yyyyMMdd_HHmmssfff}_clip.png");
-
-                        // ロック回避のため Bitmap にクローンして保存
-                        using (var bmp = new Bitmap(img))
+                        if (img != null)
                         {
-                            bmp.Save(path, ImageFormat.Png);
+                            var sw = new SnapWindow(this);
+                            try
+                            {
+                                sw.SetImageFromClipboard(img);
+                                sw.Show();
+                                return true;
+                            }
+                            catch
+                            {
+                                sw.Dispose();
+                                throw;
+                            }
                         }
-
-                        var sw = new SnapWindow(this)
-                        {
-                            StartPosition = FormStartPosition.CenterScreen
-                        };
-
-                        // 可能なら「クリップボード由来」であることをマーク（存在しない場合は無視）
-                        // try { sw.CurrentLoadMethod = LoadMethod.Clipboard; } catch { /* no-op */ }
-
-                        sw.setImageFromPath(path);
-                        sw.Show();
-                        return true;
                     }
                 }
 
@@ -558,6 +603,7 @@ namespace Kiritori
 
         public void openImageFromHistory(ToolStripMenuItem item)
         {
+            if (BlockCaptureDuringManagedUpdate()) return;
             if (s == null)
             {
                 s = new ScreenWindow(this);
@@ -569,93 +615,305 @@ namespace Kiritori
         {
             if (sw == null) return;
 
-            if (Properties.Settings.Default.HistoryLimit <= 0)
+            if (HistoryStopping || CommittedHistoryLimit <= 0 || !EnsureHistoryLoaded())
                 return;
 
-            Bitmap src = sw.GetCurrentBitmapClone();
-            if (src == null) return;
+            using (var src = sw.GetCurrentBitmapClone())
+            {
+                if (src != null)
+                    SaveBitmapToHistory(src, sw.CurrentLoadMethod, description);
+            }
+        }
 
-            // 実体PNG保存→entry作成→UI追加（ここは今のまま）
-            Directory.CreateDirectory(HistoryTempDir);
-            string path = Path.Combine(HistoryTempDir, DateTime.Now.ToString("yyyyMMdd_HHmmssfff") + ".png");
-            try { src.Save(path, ImageFormat.Png); } catch { path = null; }
+        private void SaveBitmapToHistory(Bitmap src, LoadMethod method, string description)
+        {
+            var loadedAt = DateTime.Now;
+            var fileName = loadedAt.ToString("yyyyMMdd_HHmmssfff", CultureInfo.InvariantCulture)
+                + "_" + Guid.NewGuid().ToString("N") + ".png";
+            string path = Path.Combine(HistoryTempDir, fileName);
+            bool created = false;
+            try
+            {
+                Directory.CreateDirectory(HistoryTempDir);
+                if (!IsSafeHistoryDirectory(HistoryTempDir))
+                {
+                    Log.Warn("History directory is redirected or unavailable; preserving existing data.", "History");
+                    return;
+                }
+                using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+                {
+                    created = true;
+                    src.Save(stream, ImageFormat.Png);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (created) SafeDelete(path);
+                Log.Debug($"History image save failed: {ex}", "History");
+                return;
+            }
 
             var entry = new HistoryEntry
             {
                 Path        = path,
                 Thumb       = MakeThumbnailSafe(src),
                 Resolution  = src.Size,
-                LoadedAt    = DateTime.Now,
-                Method      = LoadMethod.Capture,
+                LoadedAt    = loadedAt,
+                Method      = method == LoadMethod.Clipboard ? LoadMethod.Clipboard : LoadMethod.Capture,
                 Description = description   // ここは最初はだいたい null
             };
             AddHistoryEntryAndRefreshUI(entry);
 
-            // フラグOFFならここで終わり（OCRは走らない）
-            if (!Properties.Settings.Default.HistoryIncludeOcr)
-            {
-                try { src.Dispose(); } catch { }
-                return;
-            }
-
-            // 以降は今の非同期OCR（順序は src→ocrCopy→src.Dispose の順）
-            Bitmap ocrCopy = null;
-            try { ocrCopy = new Bitmap(src); } catch { }
-            try { src.Dispose(); } catch { }
-
-            if (ocrCopy == null) return;
-
-            Task.Run(async () =>
-            {
-                try
-                {
-                    var text = await OcrFacade.RunAsync(
-                        ocrCopy,
-                        copyToClipboard: false,
-                        preprocess: true
-                        ).ConfigureAwait(false);
-
-                    if (!string.IsNullOrEmpty(text) && this != null && this.IsHandleCreated)
-                    {
-                        this.BeginInvoke((Action)(() =>
-                        {
-                            // 念のため、反映直前にもフラグ確認（途中で設定がOFFになったケースに配慮）
-                            if (!Properties.Settings.Default.HistoryIncludeOcr) return;
-
-                            entry.Description = text;
-                            UpdateHistoryRow(entry);
-                        }));
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log.Debug("Async OCR in setHistory failed: " + ex.Message, "History");
-                }
-                finally
-                {
-                    try { ocrCopy.Dispose(); } catch { }
-                }
-            });
+            if (HistoryStopping || !Properties.Settings.Default.HistoryIncludeOcr || !string.IsNullOrWhiteSpace(entry.Description)) return;
+            if (_historyOcrQueue == null)
+                _historyOcrQueue = new HistoryWorkQueue<HistoryEntry>(100, ProcessHistoryOcrAsync,
+                    ex => Log.Debug("Async history OCR failed: " + ex.Message, "History"));
+            _historyOcrQueue.Enqueue(entry);
         }
-        // 履歴が変わったときに呼ぶ（毎回即時保存：再起動時に履歴が失われるのを防ぐ）
+
+        private async Task ProcessHistoryOcrAsync(HistoryEntry entry)
+        {
+            if (HistoryStopping || !Properties.Settings.Default.HistoryIncludeOcr || string.IsNullOrEmpty(entry.Path)) return;
+            var initialDescription = Volatile.Read(ref entry.Description);
+            if (!string.IsNullOrWhiteSpace(initialDescription)) return; // manual/supplied OCR wins
+            // Pending items hold no bitmap. Decode only the one currently being
+            // processed; evicted files are skipped even if already dequeued.
+            string text;
+            try
+            {
+                using (var stream = new FileStream(entry.Path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete))
+                using (var image = Image.FromStream(stream, false, false))
+                using (var bitmap = new Bitmap(image))
+                    text = await OcrFacade.RunAsync(bitmap, copyToClipboard: false, preprocess: true).ConfigureAwait(false);
+            }
+            catch (FileNotFoundException) { return; }
+            catch (DirectoryNotFoundException) { return; }
+            if (string.IsNullOrWhiteSpace(text) || HistoryStopping || IsDisposed || Disposing || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (HistoryStopping || IsDisposed || Disposing || !Properties.Settings.Default.HistoryIncludeOcr) return;
+                    var item = FindHistoryMenuItem(entry);
+                    if (item == null || !File.Exists(entry.Path)) return; // evicted/deleted/replaced while OCR was running
+                    if (!string.Equals(entry.Description, initialDescription, StringComparison.Ordinal)) return; // a manual result arrived
+                    entry.Description = text;
+                    UpdateHistoryRow(entry);
+                }));
+            }
+            catch (InvalidOperationException) { }
+        }
+
+        private ToolStripMenuItem FindHistoryMenuItem(HistoryEntry entry)
+            => historyToolStripMenuItem.DropDownItems.OfType<ToolStripMenuItem>()
+                .FirstOrDefault(item => ReferenceEquals(item.Tag, entry));
+
+        private void QueueTrayHistoryThumbnails()
+        {
+            if (HistoryStopping) return;
+            if (_historyTrayThumbQueue == null)
+                _historyTrayThumbQueue = new HistoryWorkQueue<HistoryEntry>(100, LoadTrayThumbnailAsync,
+                    ex => Log.Debug("History tray thumbnail failed: " + ex.Message, "History"));
+            foreach (var entry in GetHistoryEntriesSnapshot())
+                if (entry.Thumb == null && !string.IsNullOrEmpty(entry.Path)) _historyTrayThumbQueue.Enqueue(entry);
+        }
+
+        private async Task LoadTrayThumbnailAsync(HistoryEntry entry)
+        {
+            if (HistoryStopping) return;
+            // Startup does not decode images. At most one background frame is
+            // outstanding; shutdown cancels the handoff without waiting for UI.
+            var cancellation = _historyShutdownCancellation.Token;
+            using (var result = HistoryPreviewLoader.LoadThumbnail(entry.Path, 64, 64, cancellation))
+            {
+                Bitmap frame = result.TakeFrame();
+                if (frame == null) return;
+                if (HistoryStopping || IsDisposed || Disposing || !IsHandleCreated) { frame.Dispose(); return; }
+                var delivered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                void ReleaseFrame()
+                {
+                    Interlocked.Exchange(ref frame, null)?.Dispose();
+                    delivered.TrySetResult(false);
+                }
+                using (cancellation.Register(ReleaseFrame))
+                {
+                    try
+                    {
+                        if (!HistoryStopping)
+                            BeginInvoke((Action)(() =>
+                            {
+                                var pending = Interlocked.Exchange(ref frame, null);
+                                if (pending == null) return;
+                                try
+                                {
+                                    if (!HistoryStopping && !IsDisposed && !Disposing &&
+                                        historyToolStripMenuItem.DropDown.Visible && File.Exists(entry.Path))
+                                    {
+                                        var item = FindHistoryMenuItem(entry);
+                                        if (item != null && entry.Thumb == null)
+                                        {
+                                            item.Image = pending;
+                                            entry.Thumb = pending;
+                                            pending = null; // entry now owns the frame
+                                        }
+                                    }
+                                }
+                                catch (Exception ex) { Log.Debug("History tray thumbnail handoff failed: " + ex.Message, "History"); }
+                                finally
+                                {
+                                    pending?.Dispose();
+                                    delivered.TrySetResult(true);
+                                }
+                            }));
+                        else ReleaseFrame();
+                    }
+                    catch (InvalidOperationException) { ReleaseFrame(); }
+                    catch { ReleaseFrame(); throw; }
+                    await delivered.Task.ConfigureAwait(false);
+                }
+            }
+        }
+
+        // Apply only after the HistoryLimit value has been persisted, never on
+        // ordinary Settings.PropertyChanged (the preference can be cancelled).
+        internal void ApplyCommittedHistoryLimit()
+        {
+            // Immediate enablement or a non-interactive configuration change
+            // is not permission to delete previously recorded history.
+            ApplyHistoryLimit(false);
+        }
+
+        internal int GetHistoryTrimCount(int limit)
+        {
+            if (!EnsureHistoryLoaded()) return -1;
+            return Math.Max(0, GetHistoryEntriesSnapshot().Count - Math.Max(0, limit));
+        }
+
+        internal void ApplyConfirmedHistoryLimit() => ApplyHistoryLimit(true);
+
+        private void ApplyHistoryLimit(bool confirmedTrim)
+        {
+            if (HistoryStopping) return;
+            int next = Math.Max(0, Properties.Settings.Default.HistoryLimit);
+            if (next == _committedHistoryLimit && !confirmedTrim) return;
+            try
+            {
+                if (!EnsureHistoryLoaded()) return;
+                _committedHistoryLimit = next;
+                if (confirmedTrim)
+                {
+                    foreach (var entry in GetHistoryEntriesSnapshot()) entry.RetentionProtected = false;
+                    TrimHistoryToLimit();
+                }
+                else ProtectHistoryBeyondCurrentLimit();
+                MarkHistoryDirty();
+                HistoryBridge.RaiseChanged(this);
+            }
+            catch (Exception ex) { Log.Debug("Apply history limit: " + ex, "History"); }
+        }
+
+        // A mismatching limit may be caused by a reset or a legacy setting.
+        // Protect the full old unprotected set, rather than guessing which
+        // captures the user wanted to lose. The optional index marker keeps
+        // this protection across restarts; new captures retain their own cap.
+        private void ProtectHistoryBeyondCurrentLimit()
+        {
+            var normal = GetHistoryEntriesSnapshot().Where(e => !e.RetentionProtected).ToList();
+            if (normal.Count > CommittedHistoryLimit)
+            {
+                foreach (var entry in normal) entry.RetentionProtected = true;
+                // Preserve the marker on clean shutdown even if no capture
+                // arrives. Startup itself still does not modify any files.
+                _historyDirty = true;
+            }
+        }
+
         private void MarkHistoryDirty()
         {
             _historyDirty = true;
-            _historyDirtyCount++;
             SaveHistoryIfDirty();
         }
 
-        // 「必要な時だけ」保存する軽量フラッシュ
         private void SaveHistoryIfDirty()
         {
-            if (!_historyDirty) return;
-            _historyDirty = false;
-            _historyDirtyCount = 0;
-            SaveHistoryToIndex();   // 既存：TSVを書き出すだけの軽処理
+            if (_historyDirty)
+            {
+                if (!SaveHistoryToIndex()) return;
+                _historyDirty = false;
+            }
+            DeletePendingOwnedHistoryFiles();
         }
+
+        private void QueueOwnedHistoryDelete(HistoryEntry entry)
+        {
+            if (entry != null && TryGetOwnedHistoryImagePath(entry.Path, entry.Method, out var path))
+            {
+                if (_pendingOwnedHistoryDeletes == null)
+                    _pendingOwnedHistoryDeletes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                _pendingOwnedHistoryDeletes.Add(path);
+            }
+        }
+
+        private void DeletePendingOwnedHistoryFiles()
+        {
+            if (_pendingOwnedHistoryDeletes == null || _pendingOwnedHistoryDeletes.Count == 0) return;
+            var retained = GetRetainedHistoryPaths();
+            foreach (var path in _pendingOwnedHistoryDeletes.ToArray())
+            {
+                if (retained.Contains(path)) { _pendingOwnedHistoryDeletes.Remove(path); continue; }
+                SafeDelete(path);
+                if (!File.Exists(path)) _pendingOwnedHistoryDeletes.Remove(path);
+            }
+        }
+
+        private void RemoveHistoryMenuItem(ToolStripItem item)
+        {
+            if (item is ToolStripMenuItem menu && menu.Tag is HistoryEntry entry)
+            {
+                _historyOcrQueue?.Remove(entry);
+                _historyTrayThumbQueue?.Remove(entry);
+                var thumb = entry.Thumb;
+                entry.Thumb = null;
+                menu.Image = null;
+                menu.Tag = null;
+                try { thumb?.Dispose(); } catch { }
+            }
+            historyToolStripMenuItem.DropDownItems.Remove(item);
+            item.Dispose();
+        }
+
+        private void TrimHistoryToLimit()
+        {
+            var normal = historyToolStripMenuItem.DropDownItems.OfType<ToolStripMenuItem>()
+                .Where(item => item.Tag is HistoryEntry entry && !entry.RetentionProtected).ToList();
+            for (int i = normal.Count - 1; i >= CommittedHistoryLimit; i--)
+            {
+                var last = normal[i];
+                var entry = last.Tag as HistoryEntry;
+                // A lexical app-owned path behind a junction/reparse point
+                // (or otherwise uninspectable) is not safe to trim at all.
+                if (TryGetLexicalOwnedHistoryImagePath(entry.Path, entry.Method, out var path) &&
+                    !IsSafeHistoryFile(path))
+                {
+                    entry.RetentionProtected = true;
+                    continue;
+                }
+                QueueOwnedHistoryDelete(entry);
+                RemoveHistoryMenuItem(last);
+            }
+        }
+
         private void AddHistoryEntryAndRefreshUI(HistoryEntry entry)
         {
-            if (Properties.Settings.Default.HistoryLimit <= 0) return;
+            int limit = CommittedHistoryLimit;
+            if (limit <= 0)
+            {
+                entry.Thumb?.Dispose();
+                if (TryGetOwnedHistoryImagePath(entry.Path, entry.Method, out var path))
+                    SafeDelete(path);
+                return;
+            }
             // 表示テキストを生成（ファイル名・解像度・時刻・説明など）
             var text = FormatHistoryText(
                 path: entry.Path,
@@ -682,68 +940,28 @@ namespace Kiritori
             historyToolStripMenuItem.DropDownItems.Insert(0, mi);
 
             // 上限を超えたら末尾から削除
-            int limit = Properties.Settings.Default.HistoryLimit;
-            if (limit > 0 && historyToolStripMenuItem.DropDownItems.Count > limit)
-            {
-                var last = historyToolStripMenuItem.DropDownItems[historyToolStripMenuItem.DropDownItems.Count - 1] as ToolStripMenuItem;
-                historyToolStripMenuItem.DropDownItems.RemoveAt(historyToolStripMenuItem.DropDownItems.Count - 1);
-                try { (last?.Image as Bitmap)?.Dispose(); } catch { }
-                try { (last?.Tag as HistoryEntry)?.Thumb?.Dispose(); } catch { }
-                last?.Dispose();
-            }
-
-            // すぐにインデックスへも反映したいならここで保存（任意）
-            // SaveHistoryToIndex();
+            TrimHistoryToLimit();
             MarkHistoryDirty();
-            NotifyPrefFormHistoryChanged();
+            HistoryBridge.RaiseChanged(this);
         }
 
         private void UpdateHistoryRow(HistoryEntry entry)
         {
-            // OCR完了時など、同じ参照の行だけテキストを差し替え
-            foreach (ToolStripItem tsi in historyToolStripMenuItem.DropDownItems)
-            {
-                var mi = tsi as ToolStripMenuItem;
-                if (mi?.Tag == entry)
-                {
-                    mi.Text = FormatHistoryText(
-                        path: (!string.IsNullOrEmpty(entry.Path) ? entry.Path : null),
-                        method: entry.Method,
-                        res: entry.Resolution,
-                        loadedAt: entry.LoadedAt,
-                        description: entry.Description);
-                    mi.AutoToolTip = !string.IsNullOrEmpty(entry.Path);
-                    mi.ToolTipText = entry.Path;
-                    break;
-                }
-            }
-
-            // 変更を保存したい場合は任意で
-            // SaveHistoryToIndex();
+            var mi = FindHistoryMenuItem(entry);
+            if (mi == null) return;
+            mi.Text = FormatHistoryText(entry.Path, entry.Method, entry.Resolution, entry.LoadedAt, entry.Description);
+            mi.AutoToolTip = !string.IsNullOrEmpty(entry.Path);
+            mi.ToolTipText = entry.Path;
             MarkHistoryDirty();
-            NotifyPrefFormHistoryChanged();
             HistoryBridge.RaiseChanged(this);
         }
 
-
         private static Bitmap MakeThumbnailSafe(Image src)
         {
-            try
-            {
-                int w = 90;
-                int h = System.Math.Max(1, src.Height * w / System.Math.Max(1, src.Width));
-                Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
-                    g.InterpolationMode  = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    g.SmoothingMode      = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
-                    g.DrawImage(src, new Rectangle(0, 0, w, h));
-                }
-                return bmp;
-            }
+            try { return CreateThumb(src, 90, 90, Color.Transparent); }
             catch { return null; }
         }
+
         private static Bitmap CreateThumb(Image src, int maxW, int maxH, Color? bg = null)
         {
             if (src == null) return null;
@@ -812,233 +1030,211 @@ namespace Kiritori
         // ========== 履歴インデックス ==========
 
         // 現在のメニューの上から順に TSV で保存
-        private void SaveHistoryToIndex()
+        private bool EnsureHistoryLoaded()
+        {
+            if (HistoryStopping) return false;
+            if (_historyLoaded) return true;
+            if (!LoadHistoryFromIndex()) return false;
+            _historyLoaded = true;
+            ProtectHistoryBeyondCurrentLimit();
+            return true;
+        }
+
+        private bool SaveHistoryToIndex()
         {
             try
             {
+                if (Directory.Exists(HistoryTempDir) && !IsSafeHistoryDirectory(HistoryTempDir)) return false;
+                if (CommittedHistoryLimit == 0 && historyToolStripMenuItem.DropDownItems.Count == 0 &&
+                    (_unresolvedHistoryIndexRows?.Count ?? 0) == 0)
+                {
+                    if (File.Exists(HistoryIndexPath)) File.Delete(HistoryIndexPath);
+                    return true;
+                }
                 Directory.CreateDirectory(HistoryTempDir);
+                if (!IsSafeHistoryDirectory(HistoryTempDir)) return false;
                 var sb = new StringBuilder();
-
-                foreach (ToolStripItem tsi in historyToolStripMenuItem.DropDownItems)
+                foreach (var he in GetHistoryEntriesSnapshot())
                 {
-                    var mi = tsi as ToolStripMenuItem;
-                    if (mi?.Tag is HistoryEntry he && !string.IsNullOrEmpty(he.Path))
+                    if (string.IsNullOrEmpty(he.Path)) continue;
+                    sb.AppendLine(HistoryIndexCodec.Encode(new HistoryIndexRecord
                     {
-                        // 失効ファイルはスキップ
-                        if (!File.Exists(he.Path)) continue;
-
-                        long ticks = he.LoadedAt.Ticks;
-                        int w = he.Resolution.Width;
-                        int h = he.Resolution.Height;
-                        int method = (int)he.Method;
-
-                        // path \t ticks \t w \t h \t method
-                        sb.Append(he.Path.Replace('\t', ' ')); sb.Append('\t');
-                        sb.Append(ticks.ToString(CultureInfo.InvariantCulture)); sb.Append('\t');
-                        sb.Append(w.ToString(CultureInfo.InvariantCulture)); sb.Append('\t');
-                        sb.Append(h.ToString(CultureInfo.InvariantCulture)); sb.Append('\t');
-                        sb.Append(method.ToString(CultureInfo.InvariantCulture));
-                        sb.AppendLine();
-                    }
+                        Path = he.Path, LoadedAt = he.LoadedAt, Width = he.Resolution.Width,
+                        Height = he.Resolution.Height, Method = he.Method, Description = he.Description,
+                        RetentionProtected = he.RetentionProtected
+                    }));
                 }
-
-                File.WriteAllText(HistoryIndexPath, sb.ToString(), Encoding.UTF8);
-                Log.Debug($"History index saved: {HistoryIndexPath}", "History");
+                // Do not drop rows whose file is temporarily unavailable or
+                // whose metadata this version cannot interpret.
+                if (_unresolvedHistoryIndexRows != null)
+                    foreach (var row in _unresolvedHistoryIndexRows) sb.AppendLine(row);
+                HistoryIndexCodec.WriteAtomic(HistoryIndexPath, sb.ToString());
+                return true;
             }
             catch (Exception ex)
             {
-                Log.Debug($"SaveHistoryToIndex error: {ex}", "History");
+                Log.Debug("SaveHistoryToIndex error: " + ex, "History");
+                return false;
             }
         }
 
-        // 読込：TSV を読み、存在するファイルのみ復元してメニューを作り直す
-        private void LoadHistoryFromIndex()
+        // Metadata only; thumbnails are decoded lazily by their consumer.
+        private bool LoadHistoryFromIndex()
         {
             try
             {
-                int limit = Properties.Settings.Default.HistoryLimit;
-                if (limit <= 0)
-                {
-                    ClearHistoryMenu();
-                    return;
-                }
-                if (!File.Exists(HistoryIndexPath))
-                {
-                    Log.Debug("History index not found.", "History");
-                    return;
-                }
-
-                var lines = File.ReadAllLines(HistoryIndexPath, Encoding.UTF8);
-                if (lines.Length == 0) return;
-
-                // まず現在のメニューをクリア（Disposeは既存メソッド利用）
-                ClearHistoryMenu();
-
-                int count = 0;
-
-                foreach (var line in lines)
-                {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-
-                    var cols = line.Split('\t');
-                    if (cols.Length < 5) continue;
-
-                    string p = cols[IDX_COL_PATH];
-                    if (string.IsNullOrWhiteSpace(p) || !File.Exists(p)) continue;
-
-                    long ticks;
-                    int w, h, methodInt;
-                    if (!long.TryParse(cols[IDX_COL_LOADEDAT], NumberStyles.Integer, CultureInfo.InvariantCulture, out ticks)) ticks = DateTime.Now.Ticks;
-                    if (!int.TryParse(cols[IDX_COL_WIDTH], NumberStyles.Integer, CultureInfo.InvariantCulture, out w)) w = 0;
-                    if (!int.TryParse(cols[IDX_COL_HEIGHT], NumberStyles.Integer, CultureInfo.InvariantCulture, out h)) h = 0;
-                    if (!int.TryParse(cols[IDX_COL_METHOD], NumberStyles.Integer, CultureInfo.InvariantCulture, out methodInt)) methodInt = (int)LoadMethod.Path;
-
-                    var he = new HistoryEntry
-                    {
-                        Path = p,
-                        LoadedAt = new DateTime(ticks),
-                        Resolution = new Size(w, h),
-                        Method = (LoadMethod)methodInt
-                    };
-
-                    // サムネ生成
-                    const int TH_W = 64, TH_H = 64;
-                    using (var img = SafeLoadImageForThumb(p))
-                    {
-                        he.Thumb = (img != null) ? CreateThumb(img, TH_W, TH_H, Color.Transparent) : null;
-                    }
-
-                    // 表示テキスト
-                    var text = FormatHistoryText(
-                        path: (he.Method == LoadMethod.Path) ? he.Path : null,
-                        method: he.Method,
-                        res: (he.Resolution.Width > 0 && he.Resolution.Height > 0) ? he.Resolution : new Size(0, 0),
-                        loadedAt: he.LoadedAt
-                    );
-
-                    var mi = new ToolStripMenuItem
-                    {
-                        Image = he.Thumb,
-                        Text = text,
-                        DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
-                        ImageAlign = ContentAlignment.MiddleLeft,
-                        ImageScaling = ToolStripItemImageScaling.None,
-                        Tag = he,
-                        AutoSize = true
-                    };
-                    if (he.Method == LoadMethod.Path)
-                    {
-                        mi.AutoToolTip = true;
-                        mi.ToolTipText = he.Path;
-                    }
-                    mi.Click += historyToolStripMenuItem_item_Click;
-
-                    historyToolStripMenuItem.DropDownItems.Add(mi);
-                    count++;
-                    if (limit > 0 && count >= limit) break;
-                }
-
-                Log.Debug($"History restored: {count} items.", "History");
-            }
-            catch (Exception ex)
-            {
-                Log.Debug($"LoadHistoryFromIndex error: {ex}", "History");
-            }
-        }
-
-        // サムネ用に安全に画像を開く（ロックしない）
-        private static Image SafeLoadImageForThumb(string path)
-        {
-            try
-            {
-                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                using (var img = Image.FromStream(fs, useEmbeddedColorManagement: false, validateImageData: false))
-                {
-                    return new Bitmap(img); // ストリームに依存しない独立ビットマップ
-                }
-            }
-            catch { return null; }
-        }
-
-        // 追加：履歴フォルダ配下チェック（正規化して厳密比較）
-        private static bool IsUnderDir(string path, string root)
-        {
-            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(root)) return false;
-            var full = Path.GetFullPath(path);
-            var fullRoot = Path.GetFullPath(root)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                + Path.DirectorySeparatorChar;
-            return full.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private void PruneHistoryFilesBeyondLimit()
-        {
-            try
-            {
-                int limit = Properties.Settings.Default.HistoryLimit;
-                Directory.CreateDirectory(HistoryTempDir);
-
-                // 履歴インデックスに載っている“管理対象”だけを集合化
-                var managed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var entries = new List<HistoryEntry>();
+                var unresolved = new List<string>();
                 if (File.Exists(HistoryIndexPath))
                 {
-                    foreach (var line in File.ReadAllLines(HistoryIndexPath, Encoding.UTF8))
+                    foreach (string line in File.ReadLines(HistoryIndexPath, Encoding.UTF8))
                     {
-                        var cols = line.Split('\t');
-                        if (cols.Length > 0)
+                        if (!HistoryIndexCodec.TryDecode(line, out var record) || !File.Exists(record.Path))
                         {
-                            var p = cols[IDX_COL_PATH];
-                            if (!string.IsNullOrWhiteSpace(p))
-                                managed.Add(Path.GetFullPath(p));
+                            if (!string.IsNullOrWhiteSpace(line)) unresolved.Add(line);
+                            continue;
                         }
+                        entries.Add(new HistoryEntry
+                        {
+                            Path = record.Path, LoadedAt = record.LoadedAt,
+                            Resolution = new Size(record.Width, record.Height), Method = record.Method,
+                            Description = record.Description, Thumb = null,
+                            RetentionProtected = record.RetentionProtected
+                        });
                     }
                 }
 
-                // --- 履歴OFF（0以下）は“管理対象だけ”を安全に削除 ---
-                if (limit <= 0)
+                ClearHistoryMenu();
+                // Rows temporarily unavailable on a previous startup may
+                // have been preserved later in the TSV. Restore chronological
+                // order; OrderByDescending is stable for equal timestamps.
+                foreach (var entry in entries.OrderByDescending(item => item.LoadedAt))
                 {
-                    foreach (var p in managed)
+                    var item = new ToolStripMenuItem
                     {
-                        if (File.Exists(p) && IsUnderDir(p, HistoryTempDir) && IsImageExt(Path.GetExtension(p)))
-                            SafeDelete(p);
-                    }
-                    try { if (File.Exists(HistoryIndexPath)) File.Delete(HistoryIndexPath); } catch { }
-                    return;
+                        Text = FormatHistoryText(entry.Path, entry.Method, entry.Resolution, entry.LoadedAt, entry.Description),
+                        DisplayStyle = ToolStripItemDisplayStyle.ImageAndText,
+                        ImageAlign = ContentAlignment.MiddleLeft, ImageScaling = ToolStripItemImageScaling.None,
+                        Tag = entry, AutoSize = true, AutoToolTip = !string.IsNullOrEmpty(entry.Path), ToolTipText = entry.Path
+                    };
+                    item.Click += historyToolStripMenuItem_item_Click;
+                    historyToolStripMenuItem.DropDownItems.Add(item);
                 }
-
-                // ★「管理対象外は削除する」処理はやめる（安全策）
-                // （元コードの all→managedに無いものを消すループは削除）
-
-                // --- 上限超過の削除も“管理対象だけ”で実施 ---
-                var remaining = managed
-                    .Select(p => { try { return new FileInfo(p); } catch { return null; } })
-                    .Where(fi => fi != null && fi.Exists
-                                && IsUnderDir(fi.FullName, HistoryTempDir)
-                                && IsImageExt(fi.Extension))
-                    .OrderByDescending(fi => fi.CreationTimeUtc)
-                    .ToList();
-
-                if (remaining.Count > limit)
-                {
-                    foreach (var fi in remaining.Skip(limit))
-                        SafeDelete(fi.FullName);
-                }
+                _unresolvedHistoryIndexRows = unresolved;
+                Log.Debug($"History restored: {entries.Count} metadata entries.", "History");
+                return true;
             }
             catch (Exception ex)
             {
-                Log.Debug($"PruneHistoryFilesBeyondLimit error: {ex}", "History");
+                Log.Debug("LoadHistoryFromIndex error: " + ex, "History");
+                return false;
+            }
+        }
+
+        internal static string NormalizeHistoryPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            try { return Path.GetFullPath(path); }
+            catch (ArgumentException) { return null; }
+            catch (NotSupportedException) { return null; }
+            catch (PathTooLongException) { return null; }
+        }
+
+        internal static bool TryGetOwnedHistoryImagePath(string path, LoadMethod method, out string fullPath)
+        {
+            if (TryGetLexicalOwnedHistoryImagePath(path, method, out fullPath) && IsSafeHistoryFile(fullPath))
+                return true;
+            fullPath = null;
+            return false;
+        }
+
+        private static bool IsSafeHistoryFile(string path)
+        {
+            try
+            {
+                var file = File.GetAttributes(path);
+                return (file & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0 &&
+                    IsSafeHistoryDirectory(Path.GetDirectoryName(path));
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static bool IsSafeHistoryDirectory(string path)
+        {
+            try
+            {
+                // Check the complete lexical ancestor chain, not just the
+                // filename. Directory redirects must fail closed.
+                for (var parent = new DirectoryInfo(path); parent != null; parent = parent.Parent)
+                {
+                    var flags = parent.Attributes;
+                    if ((flags & FileAttributes.Directory) == 0 || (flags & FileAttributes.ReparsePoint) != 0)
+                        return false;
+                }
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static bool TryGetLexicalOwnedHistoryImagePath(string path, LoadMethod method, out string fullPath)
+        {
+            fullPath = null;
+            if (method != LoadMethod.Capture && method != LoadMethod.Clipboard) return false;
+
+            var normalizedPath = NormalizeHistoryPath(path);
+            if (normalizedPath == null
+                || !string.Equals(Path.GetDirectoryName(normalizedPath), HistoryTempDir, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(Path.GetExtension(normalizedPath), ".png", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var name = Path.GetFileNameWithoutExtension(normalizedPath);
+            // Older entries used a timestamp alone. Newer ones append a GUID.
+            const int timestampLength = 18;
+            if (name.Length != timestampLength
+                && (name.Length != timestampLength + 33 || name[timestampLength] != '_'
+                    || !Guid.TryParseExact(name.Substring(timestampLength + 1), "N", out _)))
+                return false;
+            if (!DateTime.TryParseExact(name.Substring(0, timestampLength), "yyyyMMdd_HHmmssfff",
+                    CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+                return false;
+
+            fullPath = normalizedPath;
+            return true;
+        }
+
+        private HashSet<string> GetRetainedHistoryPaths()
+        {
+            var paths = new HashSet<string>(GetHistoryEntriesSnapshot().Select(entry => NormalizeHistoryPath(entry.Path)),
+                StringComparer.OrdinalIgnoreCase);
+            AddUnresolvedHistoryPaths(paths);
+            return paths;
+        }
+
+        // Manual recycle and automatic retention share the unresolved-path
+        // protection, even for malformed rows we can't show in the UI.
+        internal void AddUnresolvedHistoryPaths(HashSet<string> paths)
+        {
+            if (paths == null || _unresolvedHistoryIndexRows == null) return;
+            foreach (var row in _unresolvedHistoryIndexRows)
+            {
+                int separator = row.IndexOf('\t');
+                if (separator > 0)
+                {
+                    var path = NormalizeHistoryPath(row.Substring(0, separator));
+                    if (path != null) paths.Add(path);
+                }
             }
         }
 
         public void RemoveHistoryEntries(IEnumerable<HistoryEntry> targets)
         {
-            Log.Debug("Main->Remove req: " + string.Join(", ",
-                targets.Where(t => t != null).Select(HistoryKey)), "History");
-            if (targets == null) return;
+            if (HistoryStopping || targets == null) return;
+            var requested = targets.Where(t => t != null).ToList();
+            Log.Debug("Main->Remove req: " + string.Join(", ", requested.Select(HistoryKey)), "History");
 
             // 参照ではなくキーで一致判定する
             var targetKeys = new HashSet<string>(
-                targets.Where(t => t != null).Select(HistoryKey),
+                requested.Select(HistoryKey),
                 StringComparer.OrdinalIgnoreCase);
 
             int removed = 0;
@@ -1053,10 +1249,7 @@ namespace Kiritori
                     if (targetKeys.Contains(key))
                     {
                         Log.Debug($"Main->Remove HIT: {HistoryKey(he)}", "History");
-                        try { (mi.Image as Bitmap)?.Dispose(); } catch { }
-                        try { he?.Thumb?.Dispose(); } catch { }
-                        historyToolStripMenuItem.DropDownItems.RemoveAt(i);
-                        mi.Dispose();
+                        RemoveHistoryMenuItem(mi);
                         removed++;
                     }
                 }
@@ -1193,8 +1386,6 @@ namespace Kiritori
         private void ClearHistoryMenu()
         {
             // UI スレッド保証
-            if (this.InvokeRequired) { this.Invoke((Action)ClearHistoryMenu); return; }
-
             try
             {
                 // メニューが開いているときは先に閉じる（安全策）
@@ -1204,25 +1395,8 @@ namespace Kiritori
             catch { /* noop */ }
 
             // 列挙破壊を避ける：配列にコピーしてから逆順で外す
-            var items = historyToolStripMenuItem.DropDownItems.Cast<ToolStripItem>().ToArray();
-            for (int i = items.Length - 1; i >= 0; i--)
-            {
-                var tsi = items[i];
-
-                if (tsi is ToolStripMenuItem mi)
-                {
-                    if (mi.Tag is HistoryEntry he)
-                    {
-                        try { he.Thumb?.Dispose(); } catch { }
-                        mi.Tag = null;
-                    }
-                    try { mi.Image?.Dispose(); } catch { }
-                }
-
-                // 先にコレクションから外してから Dispose（どちらでも良いが明示的に）
-                try { historyToolStripMenuItem.DropDownItems.Remove(tsi); } catch { }
-                try { tsi.Dispose(); } catch { }
-            }
+            foreach (var item in historyToolStripMenuItem.DropDownItems.Cast<ToolStripItem>().ToArray())
+                RemoveHistoryMenuItem(item);
         }
 
         private static bool IsHistoryTempPath(string path)
@@ -1242,7 +1416,7 @@ namespace Kiritori
         {
             try
             {
-                if (File.Exists(path)) File.Delete(path);
+                if (File.Exists(path) && IsSafeHistoryFile(path)) File.Delete(path);
             }
             catch
             {
@@ -1340,11 +1514,44 @@ namespace Kiritori
             return tcs.Task;
         }
 
-        private bool _hotkeysEverRegistered;
         private HotkeySpec _lastCapSpec, _lastOcrSpec, _lastLiveSpec, _lastFixedSpec;
 
-        private static bool SameHotkey(HotkeySpec a, HotkeySpec b)
-            => a.Key == b.Key && a.Mods == b.Mods;
+        private static readonly int[] PreferenceHotkeyIds =
+            { HOTKEY_ID_CAPTURE, HOTKEY_ID_OCR, HOTKEY_ID_LIVE, HOTKEY_ID_FIXED };
+
+        internal HotkeySpec[] RegisteredPreferenceHotkeys()
+            => new[] { _lastCapSpec, _lastOcrSpec, _lastLiveSpec, _lastFixedSpec };
+
+        // Persisting settings is the caller's responsibility. On an ordinary
+        // registration conflict this method leaves the old shortcuts intact.
+        internal bool TryApplyPreferenceHotkeys(HotkeySpec[] next, bool[] changed,
+            out int failedIndex, out bool rollbackFailed)
+        {
+            failedIndex = -1;
+            rollbackFailed = false;
+            if (IsDisposed || !IsHandleCreated || InvokeRequired) return false;
+            var active = RegisteredPreferenceHotkeys();
+            IntPtr handle = Handle;
+            bool success = GlobalHotkeyTransaction.TryApply(active, next, changed,
+                (index, spec) => RegisterHotKey(handle, PreferenceHotkeyIds[index],
+                    ToWinMods(spec.Mods), (int)spec.Key) != 0,
+                index => UnregisterHotKey(handle, PreferenceHotkeyIds[index]) != 0,
+                spec =>
+                {
+                    const int probeId = 9100;
+                    if (RegisterHotKey(handle, probeId, ToWinMods(spec.Mods), (int)spec.Key) == 0)
+                        return false;
+                    return UnregisterHotKey(handle, probeId) != 0;
+                },
+                out failedIndex, out rollbackFailed);
+            _lastCapSpec = active[0];
+            _lastOcrSpec = active[1];
+            _lastLiveSpec = active[2];
+            _lastFixedSpec = active[3];
+            if (!success)
+                Log.Warn($"Could not register global shortcut slot {failedIndex}; rollback failed={rollbackFailed}", "Hotkey");
+            return success;
+        }
 
         private static int ToWinMods(ModMask m)
         {
@@ -1388,45 +1595,30 @@ namespace Kiritori
             Log.Debug($"Live    parsed: {HotkeyUtil.ToText(liveSpec)}  (Key={liveSpec.Key})", "Hotkey");
             Log.Debug($"Fixed   parsed: {HotkeyUtil.ToText(fixedSpec)}  (Key={fixedSpec.Key})", "Hotkey");
 
-            // ---- 変更無しなら何もしない（ただし未登録の初回は必ず実行）----
-            if (_hotkeysEverRegistered &&
-                SameHotkey(capSpec,   _lastCapSpec)   &&
-                SameHotkey(ocrSpec,   _lastOcrSpec)   &&
-                SameHotkey(liveSpec,  _lastLiveSpec)  &&
-                SameHotkey(fixedSpec, _lastFixedSpec))
-            {
-                Log.Debug("[Hotkey] No changes detected. Skip re-register.", "Hotkey");
-                return;
-            }
-
             // ---- 変更のあるIDだけ再登録 ----
-            ReRegisterIfChanged(HOTKEY_ID_CAPTURE, capSpec,   ref _lastCapSpec,   "CAPTURE");
-            ReRegisterIfChanged(HOTKEY_ID_OCR,     ocrSpec,   ref _lastOcrSpec,   "OCR");
-            ReRegisterIfChanged(HOTKEY_ID_LIVE,    liveSpec,  ref _lastLiveSpec,  "LIVE");
-            ReRegisterIfChanged(HOTKEY_ID_FIXED,   fixedSpec, ref _lastFixedSpec, "FIXED");
-
-            _hotkeysEverRegistered = true;
+            ReRegisterIfChanged(Handle, HOTKEY_ID_CAPTURE, capSpec, ref _lastCapSpec, "CAPTURE");
+            ReRegisterIfChanged(Handle, HOTKEY_ID_OCR, ocrSpec, ref _lastOcrSpec, "OCR");
+            ReRegisterIfChanged(Handle, HOTKEY_ID_LIVE, liveSpec, ref _lastLiveSpec, "LIVE");
+            ReRegisterIfChanged(Handle, HOTKEY_ID_FIXED, fixedSpec, ref _lastFixedSpec, "FIXED");
         }
 
         // 1 ID 分の差分再登録
-        private void ReRegisterIfChanged(int id, HotkeySpec next, ref HotkeySpec last, string tag)
+        private static void ReRegisterIfChanged(IntPtr handle, int id, HotkeySpec next, ref HotkeySpec last, string tag)
         {
-            if (_hotkeysEverRegistered && SameHotkey(next, last))
+            if (last != null)
             {
-                // 変更なし
-                return;
+                if (last.Key == next.Key && last.Mods == next.Mods) return;
+                UnregisterHotKey(handle, id);
+                last = null;
             }
-
-            try { UnregisterHotKey(this.Handle, id); } catch { /* ignore */ }
 
             int mods = ToWinMods(next.Mods);
             // 必要なら | MOD_NOREPEAT を足す
-            int ok = RegisterHotKey(this.Handle, id, mods /* | MOD_NOREPEAT */, (int)next.Key);
+            int ok = RegisterHotKey(handle, id, mods, (int)next.Key);
             if (ok == 0)
             {
                 int err = Marshal.GetLastWin32Error();
                 Log.Debug($"Register {tag} failed. mods={mods}, vk={(Keys)next.Key}, lastError=0x{err:X8}", "Hotkey");
-                // 失敗したら last は更新しない（次回変更で再試行）
             }
             else
             {

@@ -1,297 +1,230 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.IO;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Linq;
-using System.Text;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading.Tasks;
 using Windows.Globalization;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
-using System.Runtime.InteropServices.WindowsRuntime;
-using Windows.Storage.Streams;
 
 namespace Kiritori.Services.Ocr
 {
     public sealed class WindowsOcrProvider : IOcrProvider
     {
-        public string Name { get { return "Windows OCR"; } }
-        public bool IsAvailable() { return true; }
+        public string Name => "Windows OCR";
+        public bool IsAvailable() => GetSupportedLanguages().Length > 0;
+        public string[] GetSupportedLanguages() => WindowsOcrHelper.GetAvailableLanguageTags().ToArray();
 
-        /// <summary>インストール済みの OCR 言語（BCP-47）一覧（例: "ja", "en-US"）</summary>
-        public string[] GetSupportedLanguages()
-        {
-            try
-            {
-                return OcrEngine.AvailableRecognizerLanguages
-                                .Select(l => l.LanguageTag)
-                                .ToArray();
-            }
-            catch
-            {
-                return Array.Empty<string>();
-            }
-        }
-
-        public async Task<OcrResult> RecognizeAsync(Bitmap bmp, OcrOptions opt)
+        // All callers own a stable bitmap until this task finishes. Do not block
+        // the UI while preparing pixels or constructing the Windows recognizer.
+        public Task<OcrResult> RecognizeAsync(Bitmap bmp, OcrOptions opt)
         {
             if (bmp == null) throw new ArgumentNullException(nameof(bmp));
+            string requestedTag = opt?.LanguageTag;
+            bool preprocess = opt?.Preprocess == true;
+            bool includeBoxes = opt?.ReturnWithBoundingBoxes == true;
+            return Task.Run(() => RecognizeCoreAsync(bmp, requestedTag, preprocess, includeBoxes));
+        }
 
-            Bitmap working = null;
-            SoftwareBitmap swb = null;
+        private static async Task<OcrResult> RecognizeCoreAsync(Bitmap bmp, string requestedTag, bool preprocess, bool includeBoxes)
+        {
+            var engine = CreateEngine(requestedTag);
+            string tag = engine.RecognizerLanguage.LanguageTag;
+            int limit = checked((int)OcrEngine.MaxImageDimension);
+            var source = new Rectangle(Point.Empty, bmp.Size);
+            var target = GetRecognitionSize(bmp.Size, preprocess, limit);
+            Tuple<List<OcrTextLine>, bool> lines = null;
+            var tiles = OcrTilePlanner.Plan(bmp.Size, limit);
+            if (tiles.Count > 1)
+            {
+                var collected = new List<OcrTextLine>();
+                bool horizontal = true;
+                var seams = tiles.Select(t => t.Core.Left).Where(x => x > 0).Distinct().ToArray();
+                foreach (var tile in tiles)
+                {
+                    var tileResult = await RecognizeImageAsync(engine, bmp, tile.Crop,
+                        GetRecognitionSize(tile.Crop.Size, preprocess, limit)).ConfigureAwait(false);
+                    if (!tileResult.Item2 || (seams.Length > 0 &&
+                        tileResult.Item1.Any(l => l.Words.Zip(l.Words.Skip(1),
+                            (a,b) => b.Bounds.Left < a.Bounds.Left - 2).Any(x => x))))
+                    {
+                        horizontal = false;
+                        break;
+                    }
+                    collected.AddRange(OcrTilePlanner.SelectOwnedLines(tileResult.Item1, tile));
+                }
+                if (horizontal && collected.Count > 0)
+                {
+                    collected = (seams.Length > 0
+                        ? OcrTilePlanner.MergeHorizontalFragments(collected, seams)
+                        : OcrTilePlanner.RemoveDuplicates(collected)).ToList();
+                    lines = Tuple.Create(collected, true);
+                }
+            }
+            // Rotation, extreme images beyond the tile budget, and empty tile
+            // results use one bounded image so existing behavior remains usable.
+            if (lines == null)
+                lines = await RecognizeImageAsync(engine, bmp, source, target).ConfigureAwait(false);
+            return new OcrResult
+            {
+                Text = OcrTextFormatter.Format(lines.Item1, tag, lines.Item2),
+                UnformattedText = string.Join("\r\n", lines.Item1.Select(l => l.NativeText)),
+                Words = includeBoxes ? lines.Item1.SelectMany(l => l.Words).ToList() : null,
+                SelectionLines = includeBoxes ? lines.Item1 : null,
+                SelectionHorizontal = lines.Item2,
+                LanguageTag = tag
+            };
+        }
+
+        private static OcrEngine CreateEngine(string requestedTag)
+        {
+            bool automatic = string.IsNullOrWhiteSpace(requestedTag) ||
+                string.Equals(requestedTag, "auto", StringComparison.OrdinalIgnoreCase);
+            if (!automatic)
+            {
+                // Let Windows resolve BCP-47 variants, including script and region.
+                var lang = new Language(requestedTag);
+                var explicitEngine = OcrEngine.TryCreateFromLanguage(lang);
+                if (explicitEngine != null) return explicitEngine;
+                throw new InvalidOperationException("The requested Windows OCR language is not installed: " + requestedTag);
+            }
+            var engine = OcrEngine.TryCreateFromUserProfileLanguages();
+            if (engine != null) return engine;
+            foreach (var language in OcrEngine.AvailableRecognizerLanguages)
+            {
+                engine = OcrEngine.TryCreateFromLanguage(language);
+                if (engine != null) return engine;
+            }
+            throw new InvalidOperationException("Windows OCR engine is not available (no installed languages).");
+        }
+
+        private static async Task<Tuple<List<OcrTextLine>, bool>> RecognizeImageAsync(
+            OcrEngine engine, Bitmap bmp, Rectangle source, Size target)
+        {
+            // Bitmap data is converted directly to BGRA rather than encoding and
+            // decoding an intermediate BMP stream. The resize also composites
+            // transparency onto a white background for imported transparent PNGs.
+            Bitmap prepared = null;
             try
             {
-                // Windows rejects images whose width or height exceeds its runtime limit.
-                // Preserve detail when upscaling small text; fit oversized inputs even when
-                // optional preprocessing is off, instead of handing the engine an invalid bitmap.
-                Size target = GetRecognitionSize(bmp.Size, opt != null && opt.Preprocess, (int)OcrEngine.MaxImageDimension);
-                working = target == bmp.Size ? (Bitmap)bmp.Clone() : ResizeForRecognition(bmp, target);
-
-                // 2) SoftwareBitmap 化
-                swb = await ToSoftwareBitmapAsync(working).ConfigureAwait(false);
-
-                // 3) OCR エンジン作成
-                //    希望言語（空/auto/未指定可）→ 最適タグ決定 → TryCreate
-                string requestedTag = (opt != null ? opt.LanguageTag : null);
-                string resolvedTag;
-                var engine = TryCreateEngineWithFallback(requestedTag, out resolvedTag);
-                if (engine == null)
-                    throw new InvalidOperationException("Windows OCR engine is not available (no installed languages).");
-
-                // 4) OCR 実行
-                var native = await engine.RecognizeAsync(swb).AsTask().ConfigureAwait(false);
-
-                // 5) テキスト整形（行単位で単語を結合 → 正規化）
-                string text = "";
-                if (native.Lines != null)
+                bool direct = source == new Rectangle(Point.Empty, bmp.Size) &&
+                    target == bmp.Size && (bmp.PixelFormat == PixelFormat.Format32bppArgb ||
+                        bmp.PixelFormat == PixelFormat.Format32bppRgb);
+                var working = direct ? bmp : (prepared = ResizeForRecognition(bmp, source, target));
+                using (var swb = CreateSoftwareBitmap(working))
                 {
-                    var sb = new StringBuilder();
+                    var native = await engine.RecognizeAsync(swb).AsTask().ConfigureAwait(false);
+                    double sx = (double)source.Width / working.Width;
+                    double sy = (double)source.Height / working.Height;
+                    var lines = new List<OcrTextLine>();
                     foreach (var line in native.Lines)
                     {
-                        string lineText = string.Join(" ", line.Words.Select(w => w.Text));
-                        lineText = NormalizeOcrText(lineText);
-                        sb.AppendLine(lineText);
-                    }
-                    text = sb.ToString().TrimEnd();
-                }
-
-                // 6) バウンディングボックス（必要時）。前処理拡大を元倍率に補正
-                List<OcrWordBox> words = null;
-                if (opt != null && opt.ReturnWithBoundingBoxes && native.Lines != null)
-                {
-                    double toSourceX = (double)bmp.Width / working.Width;
-                    double toSourceY = (double)bmp.Height / working.Height;
-                    words = native.Lines
-                        .SelectMany(l => l.Words)
-                        .Select(w =>
+                        var words = new List<OcrWordBox>();
+                        foreach (var word in line.Words)
                         {
-                            var rect = w.BoundingRect;
-                            int left = Math.Max(0, Math.Min(bmp.Width - 1, (int)Math.Round(rect.X * toSourceX)));
-                            int top = Math.Max(0, Math.Min(bmp.Height - 1, (int)Math.Round(rect.Y * toSourceY)));
-                            int right = Math.Max(left + 1, Math.Min(bmp.Width, (int)Math.Round((rect.X + rect.Width) * toSourceX)));
-                            int bottom = Math.Max(top + 1, Math.Min(bmp.Height, (int)Math.Round((rect.Y + rect.Height) * toSourceY)));
-
-                            return new OcrWordBox
-                            {
-                                Text = w.Text,
-                                Bounds = Rectangle.FromLTRB(left, top, right, bottom)
-                            };
-                        })
-                        .ToList();
-                }
-
-                // 任意：ここで requestedTag と resolvedTag が異なる場合はログを出すと親切
-                // if (!string.Equals(NormalizeTag(requestedTag), NormalizeTag(resolvedTag), StringComparison.OrdinalIgnoreCase))
-                //     AppLog.Info($"[OCR] Language fallback: {requestedTag ?? "auto"} → {resolvedTag}");
-
-                return new OcrResult { Text = text, Words = words };
-            }
-            finally
-            {
-                // 解放順：swb → working
-                if (swb != null) swb.Dispose();
-                if (working != null) working.Dispose();
-            }
-        }
-
-        // ===== 内部ユーティリティ =====
-
-        /// <summary>
-        /// 希望タグ（null/""/"auto"可）から最適言語を解決し、OcrEngine を生成。
-        /// 優先度: exact → 同一2文字言語 → CurrentUICulture → 英語 → 一覧先頭 → UserProfileLanguages
-        /// </summary>
-        private static OcrEngine TryCreateEngineWithFallback(string preferredOrAuto, out string resolvedTag)
-        {
-            resolvedTag = null;
-
-            // まずはインストール済み一覧
-            string[] available;
-            try
-            {
-                available = OcrEngine.AvailableRecognizerLanguages.Select(l => l.LanguageTag).ToArray();
-            }
-            catch
-            {
-                available = Array.Empty<string>();
-            }
-
-            // 1) 明示指定があれば最適化（"auto" や空は無視）
-            string picked = PickBestTag(preferredOrAuto, available);
-            if (!string.IsNullOrEmpty(picked))
-            {
-                var eng = OcrEngine.TryCreateFromLanguage(new Language(picked));
-                if (eng != null)
-                {
-                    resolvedTag = picked;
-                    return eng;
+                            var r = word.BoundingRect;
+                            int left = source.Left + Math.Max(0, Math.Min(source.Width - 1, (int)Math.Round(r.X * sx)));
+                            int top = source.Top + Math.Max(0, Math.Min(source.Height - 1, (int)Math.Round(r.Y * sy)));
+                            int right = Math.Max(left + 1, source.Left + Math.Min(source.Width, (int)Math.Round((r.X + r.Width) * sx)));
+                            int bottom = Math.Max(top + 1, source.Top + Math.Min(source.Height, (int)Math.Round((r.Y + r.Height) * sy)));
+                            words.Add(new OcrWordBox { Text = word.Text, Bounds = Rectangle.FromLTRB(left, top, right, bottom) });
+                        }
+                        lines.Add(new OcrTextLine(line.Text, words));
+                    }
+                    return Tuple.Create(lines, Math.Abs(native.TextAngle ?? 0) < 2.0);
                 }
             }
-
-            // 2) ユーザープロファイル言語
-            var fromProfile = OcrEngine.TryCreateFromUserProfileLanguages();
-            if (fromProfile != null)
-            {
-                // どのタグが選ばれたかは API から直接は取れないので、代表として UI 言語等を入れる
-                // 必要なら AvailableRecognizerLanguages との交差で推定してもOK
-                resolvedTag = GuessFromProfileOrUi(available);
-                return fromProfile;
-            }
-
-            // 3) 一覧から最後の砦（先頭）
-            if (available.Length > 0)
-            {
-                var eng = OcrEngine.TryCreateFromLanguage(new Language(available[0]));
-                if (eng != null)
-                {
-                    resolvedTag = available[0];
-                    return eng;
-                }
-            }
-
-            // すべて失敗
-            return null;
+            finally { prepared?.Dispose(); }
         }
-
-        /// <summary>希望タグとインストール済みから最適タグを選ぶ。</summary>
-        private static string PickBestTag(string preferredOrAuto, string[] available)
-        {
-            if (available == null || available.Length == 0) return null;
-
-            var pref = (preferredOrAuto ?? "").Trim();
-            if (string.Equals(pref, "auto", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(pref))
-            {
-                // auto の場合は UI 言語 → 英語 → 先頭
-                var ui = ToIso(System.Globalization.CultureInfo.CurrentUICulture.Name);
-                var fromUi = available.FirstOrDefault(t => string.Equals(ToIso(t), ui, StringComparison.OrdinalIgnoreCase));
-                if (!string.IsNullOrEmpty(fromUi)) return fromUi;
-
-                var en = available.FirstOrDefault(t => string.Equals(ToIso(t), "en", StringComparison.OrdinalIgnoreCase));
-                if (!string.IsNullOrEmpty(en)) return en;
-
-                return available[0];
-            }
-
-            // 1) 完全一致
-            var exact = available.FirstOrDefault(t => string.Equals(t, pref, StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrEmpty(exact)) return exact;
-
-            // 2) 2文字コード一致
-            var prefIso = ToIso(pref);
-            var two = available.FirstOrDefault(t => string.Equals(ToIso(t), prefIso, StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrEmpty(two)) return two;
-
-            // 3) UI 言語
-            var uiIso = ToIso(System.Globalization.CultureInfo.CurrentUICulture.Name);
-            var fromUi2 = available.FirstOrDefault(t => string.Equals(ToIso(t), uiIso, StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrEmpty(fromUi2)) return fromUi2;
-
-            // 4) 英語
-            var en2 = available.FirstOrDefault(t => string.Equals(ToIso(t), "en", StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrEmpty(en2)) return en2;
-
-            // 5) 先頭
-            return available[0];
-        }
-
-        private static string GuessFromProfileOrUi(string[] available)
-        {
-            if (available == null || available.Length == 0) return null;
-            var uiIso = ToIso(System.Globalization.CultureInfo.CurrentUICulture.Name);
-            var fromUi = available.FirstOrDefault(t => string.Equals(ToIso(t), uiIso, StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrEmpty(fromUi)) return fromUi;
-
-            var en = available.FirstOrDefault(t => string.Equals(ToIso(t), "en", StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrEmpty(en)) return en;
-
-            return available[0];
-        }
-
-        private static string ToIso(string tagOrName)
-        {
-            if (string.IsNullOrEmpty(tagOrName)) return tagOrName;
-            var i = tagOrName.IndexOf('-');
-            return (i > 0) ? tagOrName.Substring(0, i) : tagOrName;
-        }
-
-        // ===== 前処理・画像変換・整形 =====
 
         private static Size GetRecognitionSize(Size source, bool preprocess, int limit)
         {
+            if (limit <= 0) throw new InvalidOperationException("Windows OCR image limit is unavailable.");
             double scale = Math.Min(preprocess ? 2d : 1d, (double)limit / Math.Max(source.Width, source.Height));
+            scale = Math.Min(scale, Math.Sqrt((double)OcrTilePlanner.MaxRecognitionPixels / ((long)source.Width * source.Height)));
             return new Size(
-                Math.Max(1, Math.Min(limit, (int)Math.Round(source.Width * scale))),
-                Math.Max(1, Math.Min(limit, (int)Math.Round(source.Height * scale))));
+                Math.Max(1, Math.Min(limit, (int)Math.Floor(source.Width * scale))),
+                Math.Max(1, Math.Min(limit, (int)Math.Floor(source.Height * scale))));
         }
 
-        private static Bitmap ResizeForRecognition(Bitmap src, Size target)
+        private static Bitmap ResizeForRecognition(Bitmap src, Rectangle source, Size target)
         {
-            var output = new Bitmap(target.Width, target.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            var output = new Bitmap(target.Width, target.Height, PixelFormat.Format32bppArgb);
             try
             {
                 using (var g = Graphics.FromImage(output))
                 {
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(src, new Rectangle(Point.Empty, target));
+                    g.Clear(Color.White);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    if (source == new Rectangle(Point.Empty, src.Size))
+                        g.DrawImage(src, new Rectangle(Point.Empty, target));
+                    else
+                        g.DrawImage(src, new Rectangle(Point.Empty, target), source, GraphicsUnit.Pixel);
                 }
                 return output;
             }
-            catch
-            {
-                output.Dispose();
-                throw;
-            }
+            catch { output.Dispose(); throw; }
         }
 
-        private static async Task<SoftwareBitmap> ToSoftwareBitmapAsync(Bitmap bmp)
+        [ComImport]
+        [Guid("5B0D3235-4DBA-4D44-865E-8F1D0E4FD04D")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private unsafe interface IMemoryBufferByteAccess
         {
-            // 中間 MemoryStream を使わず、InMemoryRandomAccessStream に直接 Save する
-            using (var ras = new InMemoryRandomAccessStream())
-            using (var s = ras.AsStreamForWrite())
-            {
-                // BMP で保存（互換性重視）: .NET の GDI+ → 直接WinRTラッパに書き込み
-                bmp.Save(s, System.Drawing.Imaging.ImageFormat.Bmp);
-                s.Flush();
-                s.Position = 0; // 読み戻し位置を先頭に
-
-                var dec = await BitmapDecoder.CreateAsync(ras);
-                return await dec.GetSoftwareBitmapAsync(); // 呼び出し側で必要に応じて Dispose
-            }
+            void GetBuffer(out byte* buffer, out uint capacity);
         }
 
-        private static string NormalizeOcrText(string text)
+        private static unsafe SoftwareBitmap CreateSoftwareBitmap(Bitmap bitmap)
         {
-            if (string.IsNullOrEmpty(text)) return text;
-
-            // 連続スペース → 単一スペース
-            string t = System.Text.RegularExpressions.Regex.Replace(text, @"[ ]{2,}", " ");
-
-            // 日本語の直前/直後の半角スペースを削る（ひらがな・カタカナ・CJK）
-            t = System.Text.RegularExpressions.Regex.Replace(
-                t, @"(?<=[\p{IsHiragana}\p{IsKatakana}\p{IsCJKUnifiedIdeographs}]) ", "");
-            t = System.Text.RegularExpressions.Regex.Replace(
-                t, @" (?=[\p{IsHiragana}\p{IsKatakana}\p{IsCJKUnifiedIdeographs}])", "");
-
-            return t.Trim();
+            int width = bitmap.Width, height = bitmap.Height;
+            int rowBytes = checked(width * 4);
+            bool opaque = bitmap.PixelFormat == PixelFormat.Format32bppRgb;
+            var format = opaque ? PixelFormat.Format32bppRgb : PixelFormat.Format32bppArgb;
+            var swb = new SoftwareBitmap(BitmapPixelFormat.Bgra8, width, height, BitmapAlphaMode.Ignore);
+            try
+            {
+                // Copy directly into the locked native bitmap: no large managed
+                // byte arrays, no BMP encode/decode, no retained pixel pool.
+                using (var buffer = swb.LockBuffer(BitmapBufferAccessMode.Write))
+                using (var reference = buffer.CreateReference())
+                {
+                    ((IMemoryBufferByteAccess)reference).GetBuffer(out byte* destination, out uint capacity);
+                    var plane = buffer.GetPlaneDescription(0);
+                    long end = (long)plane.StartIndex + (long)(height - 1) * plane.Stride + rowBytes;
+                    if (destination == null || plane.StartIndex < 0 || plane.Stride < rowBytes ||
+                        plane.Width < width || plane.Height < height || end > capacity)
+                        throw new InvalidOperationException("Invalid Windows OCR bitmap buffer.");
+                    var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, format);
+                    try
+                    {
+                        if (Math.Abs((long)data.Stride) < rowBytes || data.Scan0 == IntPtr.Zero)
+                            throw new InvalidOperationException("Invalid source OCR bitmap stride.");
+                        for (int y = 0; y < height; y++)
+                        {
+                            long offset = (long)plane.StartIndex + (long)y * plane.Stride;
+                            byte* row = destination + offset;
+                            Buffer.MemoryCopy((byte*)data.Scan0.ToPointer() + (long)y * data.Stride,
+                                row, capacity - offset, rowBytes);
+                            if (!opaque)
+                                for (int i = 0; i < rowBytes; i += 4)
+                                {
+                                    int alpha = row[i + 3];
+                                    if (alpha == 255) continue;
+                                    for (int j = 0; j < 3; j++)
+                                        row[i + j] = (byte)((row[i + j] * alpha + 255 * (255 - alpha) + 127) / 255);
+                                    row[i + 3] = 255;
+                                }
+                        }
+                    }
+                    finally { bitmap.UnlockBits(data); }
+                }
+                return swb;
+            }
+            catch { swb.Dispose(); throw; }
         }
     }
 }

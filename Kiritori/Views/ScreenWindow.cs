@@ -35,9 +35,35 @@ namespace Kiritori
         private Bitmap baseBmp; // キャプチャ原本
         private Boolean isOpen;
         private ArrayList captureArray;
-        private Font fnt = new Font("Segoe UI", 10, GraphicsUnit.Point);
+        private Font fnt = UiFont.Create(10f);
+        private string _guideFontCulture = System.Globalization.CultureInfo.CurrentUICulture.Name;
         private MainApplication ma;
         private int currentDpi = 96;
+        private DisplayCaptureTopology captureTopology;
+        private PropertyChangedEventHandler _settingsChangedHandler;
+        private bool _screenResourcesDisposed;
+        private long displayChangeEpoch;
+        private long captureEpoch;
+        private const int WM_DISPLAYCHANGE = 0x007E;
+        private const int WM_NCDESTROY = 0x0082;
+        private const string NonFullscreenShellProperty = "NonRudeHWND";
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetProp(IntPtr hwnd, string name, IntPtr value);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr RemoveProp(IntPtr hwnd, string name);
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            // This temporary borderless selection canvas covers monitors, but
+            // is not a fullscreen application. Opt out of the Shell's fullscreen
+            // heuristic before Show, including when WinForms recreates the HWND.
+            // Never change the user's global notification/Do Not Disturb policy.
+            if (!SetProp(Handle, NonFullscreenShellProperty, new IntPtr(1)))
+                Log.Warn("Could not mark selection overlay as non-fullscreen: " +
+                    Marshal.GetLastWin32Error(), "Capture");
+            base.OnHandleCreated(e);
+        }
+        private const int WM_DPICHANGED = 0x02E0;
 
         // スナップ関連の既定（Settings が無い場合のフォールバック）
         private int snapGrid = 50;      // グリッド間隔(px)
@@ -95,9 +121,11 @@ namespace Kiritori
             isOpen = true;
 
             InitializeComponent();
+            UiFont.Bind(this, 9f);
 
             this.DoubleBuffered = true;
-            this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Dpi;
+            // This is a physical-pixel selection canvas, not a scaled settings form.
+            this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.None;
             this.AutoScaleDimensions = new System.Drawing.SizeF(96F, 96F);
             // 設定を反映 & 設定変更のライブ反映
             ApplySettingsFromPreferences();
@@ -144,8 +172,10 @@ namespace Kiritori
 
         private void HookSettingsChanged()
         {
-            Properties.Settings.Default.PropertyChanged += (s, e) =>
+            if (_settingsChangedHandler != null || _screenResourcesDisposed) return;
+            _settingsChangedHandler = (s, e) =>
             {
+                if (_screenResourcesDisposed || IsDisposed || Disposing) return;
                 // 必要なキーで再読込
                 if (e.PropertyName == nameof(Properties.Settings.Default.CaptureBackgroundColor) ||
                     e.PropertyName == nameof(Properties.Settings.Default.CaptureBackgroundAlphaPercent) ||
@@ -159,6 +189,7 @@ namespace Kiritori
                     if (bmp != null) pictureBox1.Refresh();
                 }
             };
+            Properties.Settings.Default.PropertyChanged += _settingsChangedHandler;
         }
 
         // ====== 入力状態（修飾キー） ======
@@ -232,8 +263,8 @@ namespace Kiritori
                     return;
                 }
                 OpenFileDialog openFileDialog1 = new OpenFileDialog();
-                openFileDialog1.Title = "Open Image";
-                openFileDialog1.Filter = "Image|*.png;*.PNG;*.jpg;*.JPG;*.jpeg;*.JPEG;*.gif;*.GIF;*.bmp;*.BMP|すべてのファイル|*.*";
+                openFileDialog1.Title = SR.T("FileDialog.OpenImage", "Open image");
+                openFileDialog1.Filter = SR.T("FileDialog.OpenImageFilter", "Image files|*.png;*.PNG;*.jpg;*.JPG;*.jpeg;*.JPEG;*.gif;*.GIF;*.bmp;*.BMP|All files|*.*");
                 openFileDialog1.FilterIndex = 1;
                 openFileDialog1.ValidateNames = false;
 
@@ -266,7 +297,7 @@ namespace Kiritori
 
                 var src = (item.Tag as SnapWindow)?.main_image;
                 if (src == null) return;
-                sw.setImageFromBMP((Bitmap)src.Clone(), LoadMethod.History);
+                sw.setImageFromBMP(src, LoadMethod.History);
                 sw.Text = (item.Tag as SnapWindow).Text;
 
                 sw.FormClosing += new FormClosingEventHandler(SW_FormClosing);
@@ -280,46 +311,114 @@ namespace Kiritori
         public void showScreenAll()
         {
             Log.Info("Screen capture started", "Capture");
-            this.Opacity = 1.0;
             this.isOpen = true;
-            DisposeCaptureSurface(); // ここで前回の bmp/baseBmp を必ず破棄する
-
+            DisposeCaptureSurface();
+            captureTopology = null;
             this.StartPosition = FormStartPosition.Manual;
-
-            var vs = GetVirtualScreenPhysical();
-            x = vs.X; y = vs.Y; w = vs.W; h = vs.H;
-            Log.Debug($"Virtual screen (physical): {x},{y} {w}x{h}", "DPI");
-
-            this.SetBounds(x, y, w, h);
-
-            // 画面キャプチャを1枚だけ保持
-            using (var tmpBmp = new Bitmap(w, h))
+            this.Opacity = 0.0; // Do not expose a stale or unverified image.
+            try
             {
-                using (var g = Graphics.FromImage(tmpBmp))
+                // Settle the compositor, then enumerate fresh devices. A display
+                // may reconnect while Kiritori is running or even while copying.
+                try { DwmFlush(); } catch { }
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    g.CopyFromScreen(new Point(x, y), new Point(0, 0), tmpBmp.Size);
+                    var topology = DisplayCaptureTopology.Read();
+                    long epoch = displayChangeEpoch;
+                    using (var snapshot = topology.Capture())
+                    {
+                        if (epoch != displayChangeEpoch || !topology.SameAs(DisplayCaptureTopology.Read()))
+                            continue;
+                        var bounds = topology.Bounds;
+                        x = bounds.X; y = bounds.Y; w = bounds.Width; h = bounds.Height;
+                        Log.Info($"Capture desktop: {bounds}; monitors={topology.Monitors.Length}", "Capture");
+                        baseBmp = (Bitmap)snapshot.Clone();
+                        using (var g = Graphics.FromImage(snapshot))
+                        using (var mask = MakeBackgroundMaskBrush())
+                            g.FillRectangle(mask, new Rectangle(0, 0, w, h));
+                        bmp = (Bitmap)snapshot.Clone();
+                    }
+                    captureTopology = topology;
+                    captureEpoch = epoch;
+                    this.SetBounds(x, y, w, h);
+                    pictureBox1.SetBounds(0, 0, w, h);
+                    pictureBox1.SizeMode = PictureBoxSizeMode.Normal;
+                    pictureBox1.Image = bmp;
+                    this.TopLevel = true;
+                    this.Show();
+                    // WinForms may reposition or autoscale a reused HWND after
+                    // Show. Verify its physical client geometry before reveal.
+                    if (!CaptureSurfaceCurrent())
+                    {
+                        this.Hide();
+                        DisposeCaptureSurface();
+                        captureTopology = null;
+                        continue;
+                    }
+                    this.Opacity = 1.0;
+                    pictureBox1.Refresh();
+                    return;
                 }
-
-                // 原本を保持したいなら Clone
-                baseBmp = (Bitmap)tmpBmp.Clone();
-
-                // マスク塗り
-                using (var g = Graphics.FromImage(tmpBmp))
-                using (var mask = MakeBackgroundMaskBrush())
-                    g.FillRectangle(mask, new Rectangle(0, 0, w, h));
-
-                // PictureBox に表示する用の bmp を差し替え
-                bmp = (Bitmap)tmpBmp.Clone();
+                CancelInvalidCapture("Display configuration changed while capturing.");
             }
+            catch (Exception ex)
+            {
+                CancelInvalidCapture(ex.Message);
+            }
+        }
 
-            pictureBox1.SetBounds(0, 0, w, h);
-            pictureBox1.SizeMode = PictureBoxSizeMode.Normal;
-            pictureBox1.Image?.Dispose();            // 既存を破棄
-            pictureBox1.Image = bmp;                 // 新しい bmp を設定
-            pictureBox1.Refresh();
+        private bool CaptureSurfaceCurrent()
+        {
+            try
+            {
+                return captureTopology != null && captureEpoch == displayChangeEpoch &&
+                    captureTopology.SameAs(DisplayCaptureTopology.Read()) &&
+                    this.PointToScreen(Point.Empty) == captureTopology.Bounds.Location &&
+                    this.ClientSize == captureTopology.Bounds.Size &&
+                    pictureBox1.PointToScreen(Point.Empty) == captureTopology.Bounds.Location &&
+                    pictureBox1.ClientSize == captureTopology.Bounds.Size &&
+                    baseBmp != null && baseBmp.Size == captureTopology.Bounds.Size;
+            }
+            catch { return false; }
+        }
 
-            this.TopLevel = true;
-            this.Show();
+        private void CancelInvalidCapture(string reason)
+        {
+            Log.Warn("Capture discarded: " + reason, "Capture");
+            this.Opacity = 0.0;
+            CloseScreen();
+            try
+            {
+                ma?.NotifyIcon?.ShowBalloonTip(2500, "Kiritori",
+                    SR.T("Capture.DisplayChanged", "The display image could not be captured correctly. Please try again."),
+                    ToolTipIcon.Info);
+            }
+            catch { }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_NCDESTROY) RemoveProp(m.HWnd, NonFullscreenShellProperty);
+            if (m.Msg == WM_DISPLAYCHANGE || m.Msg == WM_DPICHANGED)
+            {
+                displayChangeEpoch++;
+                // A queued close cannot cancel a newer capture.
+                var selected = captureTopology;
+                if (Visible && selected != null && IsHandleCreated)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action(() =>
+                        {
+                            if (Visible && ReferenceEquals(captureTopology, selected) &&
+                                captureEpoch != displayChangeEpoch)
+                                CancelInvalidCapture("Display changed during selection.");
+                        }));
+                    }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            base.WndProc(ref m);
         }
         public void showScreenOCR()
         {
@@ -345,6 +444,7 @@ namespace Kiritori
 
             // 既存：仮想スクリーン全域のオーバーレイ表示
             showScreenAll();
+            if (!Visible) return;
 
             // キーを確実に受ける
             try { this.KeyPreview = true; } catch { }
@@ -465,11 +565,7 @@ namespace Kiritori
                     outside.Exclude(rect);
                     g2.FillRegion(mask, outside);
                 }
-                using (var pen = MakeGuidePen())
-                {
-                    pen.DashStyle = System.Drawing.Drawing2D.DashStyle.Dash;
-                    g2.DrawRectangle(pen, rect);
-                }
+                DrawGuideRectangle(g2, rect, cur);
                 if (IsGuidesEnabled())
                 {
                     DrawLabel(g2, rect.Width + " x " + rect.Height, new Point(rect.Left, Math.Max(0, rect.Top - 28)));
@@ -490,6 +586,11 @@ namespace Kiritori
 
         private void ScreenWindow_MouseDown(object sender, MouseEventArgs e)
         {
+            if (!CaptureSurfaceCurrent())
+            {
+                CancelInvalidCapture("Display configuration or scale changed before selection.");
+                return;
+            }
             if (_fixed_mode && (e.Button & MouseButtons.Left) == MouseButtons.Left)
             {
                 if (Environment.TickCount < _fixed_armTick) return; // 早押しガード
@@ -567,12 +668,8 @@ namespace Kiritori
                     g.FillRegion(mask, outside);
                 }
 
-                // 選択枠（設定色＋太さ、破線）
-                using (var pen = MakeGuidePen())
-                {
-                    pen.DashStyle = DashStyle.Dash;
-                    g.DrawRectangle(pen, rc);
-                }
+                // Two-tone selection boundary; independent of the mask color.
+                DrawGuideRectangle(g, rc, cur);
 
                 if (IsGuidesEnabled())
                 {
@@ -586,11 +683,7 @@ namespace Kiritori
                     DrawLabel(g, string.Format("{0}, {1}", startPointPhys.X, startPointPhys.Y),
                             new Point(startPoint.X + 10, startPoint.Y + 10));
 
-                    using (var pen = MakeGuidePen())
-                    {
-                        g.DrawLine(pen, 0, cur.Y, bmp.Width, cur.Y);
-                        g.DrawLine(pen, cur.X, 0, cur.X, bmp.Height);
-                    }
+                    DrawCursorGuideLines(g, cur, bmp.Size);
                 }
 
                 int nowTick = Environment.TickCount;
@@ -607,6 +700,11 @@ namespace Kiritori
         private void ScreenWindow_MouseUp(object sender, MouseEventArgs e)
         {
             if (!isPressed) return;
+            if (!CaptureSurfaceCurrent())
+            {
+                CancelInvalidCapture("Display changed before completing selection.");
+                return;
+            }
             isPressed = false;
 
             try
@@ -635,71 +733,83 @@ namespace Kiritori
                             }
 
                             // もう画面は閉じてOK（baseBmpはこの中で破棄される想定）
-                            this.CloseScreen();
-
-                            // UIスレッドでOCRへ。sub の破棄は OCR 側で実施する
-                            this.BeginInvoke(new Action(async () =>
+                            if (!Services.Updates.ManagedUpdateGate.Shared.TryReserveWork(out var reservation))
                             {
-                                if (sub == null)
+                                sub?.Dispose();
+                                this.CloseScreen();
+                                return;
+                            }
+                            // Reserve before closing the selection: CloseScreen releases the
+                            // capture gate. Schedule on the main form, not this reusable overlay.
+                            try
+                            {
+                                this.CloseScreen();
+                                ma.BeginInvoke(new Action(async () =>
                                 {
-                                    Log.Debug("sub image is null.", "OCR");
-                                    NotifyOcrError();
-                                    return;
-                                }
-                                await DoOcrFromSubImageAsync(sub); // 別実装に委譲
-                            }));
+                                    using (reservation)
+                                    {
+                                        if (sub == null)
+                                        {
+                                            Log.Debug("sub image is null.", "OCR");
+                                            NotifyOcrError();
+                                            return;
+                                        }
+                                        await DoOcrFromSubImageAsync(sub);
+                                    }
+                                }));
+                            }
+                            catch (Exception ex)
+                            {
+                                sub?.Dispose();
+                                reservation.Dispose();
+                                Log.Debug("Could not schedule OCR: " + ex.Message, "OCR");
+                                NotifyOcrError();
+                            }
                             return;
                         }
                         else if (_live_mode)
                         {
-                            // ======== Live プレビュー（リアルタイム） =========
-                            // crop は baseBmp 内の相対座標なので、必ずキャプチャ原点 (x,y) を加算して
-                            // 「スクリーン上の論理座標」に直すこと！
-                            // ここで物理pxに変換しないこと（キャプチャ側だけで物理化する設計）
-
-                            // 幅・高さを偶数に丸める
-                            // int evenWidth = crop.Width & ~1;
-                            // int evenHeight = crop.Height & ~1;
-                            // var rPhysical = new Rectangle(
-                            //     crop.X + x,
-                            //     crop.Y + y,
-                            //     evenWidth,
-                            //     evenHeight
-                            // );
-                            // var rScreenLogical = Kiritori.Views.LiveCapture.GdiCaptureBackend.DpiUtil.PhysicalToLogical(rPhysical);
-                            // var rPhysical = new Rectangle(crop.X + x, crop.Y + y, crop.Width, crop.Height);
-                            // var rScreenLogical = Kiritori.Helpers.DpiUtil.PhysicalToLogical(rPhysical);
-                            // var desired = new Point(crop.X + x, crop.Y + y);
+                            // The crop coordinates and virtual desktop origin
+                            // are both physical pixels. Preserve them unchanged.
                             var srcPhys = new Rectangle(
                                 crop.X + x,
                                 crop.Y + y,
-                                (crop.Width  & ~1),
-                                (crop.Height & ~1)
+                                crop.Width,
+                                crop.Height
                             );
-                            var srcLog = Kiritori.Helpers.DpiUtil.PhysicalToLogical(srcPhys);
-                            Log.Debug($"[LivePreview] [Select] rPhys={srcPhys}  rLog={srcLog}", "LivePreview");
-                            // var rPhys = new Rectangle(crop.X + x, crop.Y + y, crop.Width, crop.Height);
-                            // var rLog  = DpiUtil.PhysicalToLogical(rPhys); // ←重要：論理に戻す
-                            // Log.Debug($"[Select] rPhys={rPhys}  rLog={rLog}", "LivePreview");
+                            Log.Debug($"[LivePreview] [Select] physical={srcPhys}", "LivePreview");
+                            CaptureSourceIdentity selectedSource;
+                            try
+                            {
+                                selectedSource = CaptureSourceIdentity.FromSelection(srcPhys, captureTopology);
+                                if (!selectedSource.Matches(srcPhys)) throw new CaptureSourceChangedException();
+                            }
+                            catch (CaptureSourceChangedException ex)
+                            {
+                                CancelInvalidCapture(ex.Message);
+                                return;
+                            }
+                            // Validate before constructing a form with global subscriptions.
+                            var liveWin = new LivePreviewWindow();
+                            try
+                            {
+                                liveWin.CaptureRect = srcPhys;
+                                liveWin.SourceRectPhysical = srcPhys;
+                                liveWin.SelectedCaptureSource = selectedSource;
+                                liveWin.StartPosition = FormStartPosition.Manual;
+                                liveWin.Location = srcPhys.Location;
+                                liveWin.MainApp = this.ma;
+                                liveWin.AutoTopMost = true;
+                                // Establish the destination monitor before creating the handle.
+                                liveWin.Show();
+                            }
+                            catch (Exception ex)
+                            {
+                                liveWin.Dispose();
+                                CancelInvalidCapture(ex.Message);
+                                return;
+                            }
 
-                            // ここは"論理px"を渡す
-                            var liveWin = new LivePreviewWindow {
-                                CaptureRect = srcLog,
-                                SourceRectPhysical = srcPhys,
-                                StartPosition = FormStartPosition.Manual,
-                                MainApp = this.ma,
-                                AutoTopMost = true,
-                            };
-                            liveWin.Show();
-
-                            // クライアント左上が rScreenLogical.Left/Top に一致するように、
-                            // DPI と非クライアント（枠/タイトルバー）を API で加味して配置。
-                            WindowAligner.MoveFormToMatchClient(liveWin, srcLog, topMost: true);
-
-                            // 表示（TopMost は MoveFormToMatchClient 内でも設定している）
-                            liveWin.Show();
-
-                            // この選択ウィンドウは役目を終えたので閉じる
                             this.CloseScreen();
 
                             // Live モードはここで終了
@@ -787,7 +897,7 @@ namespace Kiritori
             {
                 Log.Debug("Show() failed: " + ex, "Toast");
                 var main = Application.OpenForms["MainApplication"] as Kiritori.MainApplication;
-                main?.NotifyIcon?.ShowBalloonTip(2500, "Kiritori", "キャプチャを保存しました", ToolTipIcon.None);
+                main?.NotifyIcon?.ShowBalloonTip(2500, "Kiritori", SR.T("Toast.CaptureSaved", "Capture saved"), ToolTipIcon.None);
             }
         }
 
@@ -832,6 +942,11 @@ namespace Kiritori
             {
                 if (baseBmp == null || cropLocal.Width <= 0 || cropLocal.Height <= 0)
                     return;
+                if (!CaptureSurfaceCurrent())
+                {
+                    CancelInvalidCapture("Display changed before completing fixed selection.");
+                    return;
+                }
 
                 // 安全クロップ
                 var crop = Rectangle.Intersect(cropLocal, new Rectangle(0, 0, baseBmp.Width, baseBmp.Height));
@@ -902,6 +1017,7 @@ namespace Kiritori
             isPressed = false;
             rc = Rectangle.Empty;
             this.isOpen = false;
+            captureTopology = null;
             DisposeCaptureSurface();
             this.Hide();
             try { ma?.ReleaseScreenGate(); } catch { }
@@ -960,47 +1076,27 @@ namespace Kiritori
 
         // ====== DPI/スクリーン ======
         [DllImport("user32.dll")] private static extern int GetDpiForWindow(IntPtr hWnd); // Win10+
-        [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
-        [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int nIndex, uint dpi); // Win10+
-        private const int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77, SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
-
-        private struct PhysVS { public int X, Y, W, H; }
-        private PhysVS GetVirtualScreenPhysical()
-        {
-            try
-            {
-                int dpi = GetDpiForWindow(this.Handle); // 例: 96,120,144...
-                int x = GetSystemMetricsForDpi(SM_XVIRTUALSCREEN, (uint)dpi);
-                int y = GetSystemMetricsForDpi(SM_YVIRTUALSCREEN, (uint)dpi);
-                int cx = GetSystemMetricsForDpi(SM_CXVIRTUALSCREEN, (uint)dpi);
-                int cy = GetSystemMetricsForDpi(SM_CYVIRTUALSCREEN, (uint)dpi);
-                return new PhysVS { X = x, Y = y, W = cx, H = cy };
-            }
-            catch
-            {
-                var vs = SystemInformation.VirtualScreen;
-                return new PhysVS { X = vs.X, Y = vs.Y, W = vs.Width, H = vs.Height };
-            }
-        }
-
         /// <summary>
         /// DPI 変更時にフォント等を作り直す
         /// </summary>
         public void OnHostDpiChanged(int newDpi)
         {
             if (newDpi <= 0) newDpi = 96;
-            if (newDpi == currentDpi) return;
+            string culture = System.Globalization.CultureInfo.CurrentUICulture.Name;
+            if (newDpi == currentDpi && _guideFontCulture == culture) return;
             currentDpi = newDpi;
+            _guideFontCulture = culture;
 
             fnt?.Dispose();
             int basePt = 10; // 96dpi で 10pt
             float scaledPt = basePt * (currentDpi / 96f);
-            fnt = new Font("Segoe UI", scaledPt, GraphicsUnit.Point);
+            fnt = UiFont.Create(scaledPt);
         }
 
         // ====== 描画ユーティリティ ======
         private void DrawLabel(Graphics g, string text, Point anchor, int pad = 4)
         {
+            OnHostDpiChanged(currentDpi);
             var sz = g.MeasureString(text, fnt);
             var rect = new RectangleF(anchor.X, anchor.Y, sz.Width + pad * 2, sz.Height + pad * 2);
 
@@ -1014,13 +1110,65 @@ namespace Kiritori
             g.DrawString(text, fnt, Brushes.Black, rect.X + pad, rect.Y + pad);
         }
 
+        // The selection canvas is physical pixels. Only visual ornaments
+        // scale with the pointer's monitor; never alter capture coordinates.
+        private float GuideScale(Point p)
+        {
+            var topology = captureTopology;
+            if (topology != null)
+            {
+                var physical = new Point(topology.Bounds.Left + p.X, topology.Bounds.Top + p.Y);
+                foreach (var monitor in topology.Monitors)
+                    if (monitor.Bounds.Contains(physical) && monitor.ScalePercent > 0)
+                        return monitor.ScalePercent / 100f;
+            }
+            return Math.Max(1, currentDpi) / 96f;
+        }
+
+        private static Pen CreateGuidePen(float scale, bool outer)
+        {
+            return new Pen(outer ? Color.Black : Color.White,
+                Math.Max(1f, (outer ? 3f : 1f) * scale)) { LineJoin = LineJoin.Round };
+        }
+
         private void DrawCrosshair(Graphics g, Point p)
         {
-            var baseColor = GetOppositeColor(_bgColor, _bgAlphaPercent);
-            using (var pen = new Pen(baseColor, 1))
+            float scale = GuideScale(p);
+            int arm = Math.Max(6, (int)Math.Round(6 * scale));
+            using (var outer = CreateGuidePen(scale, true))
+            using (var inner = CreateGuidePen(scale, false))
             {
-                g.DrawLine(pen, p.X - 6, p.Y, p.X + 6, p.Y);
-                g.DrawLine(pen, p.X, p.Y - 6, p.X, p.Y + 6);
+                g.DrawLine(outer, p.X - arm, p.Y, p.X + arm, p.Y);
+                g.DrawLine(outer, p.X, p.Y - arm, p.X, p.Y + arm);
+                g.DrawLine(inner, p.X - arm, p.Y, p.X + arm, p.Y);
+                g.DrawLine(inner, p.X, p.Y - arm, p.X, p.Y + arm);
+            }
+        }
+
+        private void DrawGuideRectangle(Graphics g, Rectangle rect, Point pointer)
+        {
+            float scale = GuideScale(pointer);
+            using (var outer = CreateGuidePen(scale, true))
+            using (var inner = CreateGuidePen(scale, false))
+            {
+                // Dark outline and white dashes stay visible on either
+                // background even when the configurable mask is transparent.
+                g.DrawRectangle(outer, rect);
+                inner.DashStyle = DashStyle.Dash;
+                g.DrawRectangle(inner, rect);
+            }
+        }
+
+        private void DrawCursorGuideLines(Graphics g, Point p, Size size)
+        {
+            float scale = GuideScale(p);
+            using (var outer = CreateGuidePen(scale, true))
+            using (var inner = CreateGuidePen(scale, false))
+            {
+                g.DrawLine(outer, 0, p.Y, size.Width, p.Y);
+                g.DrawLine(outer, p.X, 0, p.X, size.Height);
+                g.DrawLine(inner, 0, p.Y, size.Width, p.Y);
+                g.DrawLine(inner, p.X, 0, p.X, size.Height);
             }
         }
 
@@ -1031,43 +1179,30 @@ namespace Kiritori
             return new SolidBrush(c);
         }
 
-        private Pen MakeGuidePen()
-        {
-            var baseColor = GetOppositeColor(_bgColor, _bgAlphaPercent);
-            var c = Color.FromArgb(120, baseColor); // 半透明で薄く
-            var pen = new Pen(c, 1f);
-            pen.DashStyle = DashStyle.Solid;
-            return pen;
-        }
-        private Color GetOppositeColor(Color bg, int alphaPercent)
-        {
-            // Transparent のときは黒を返す
-            if (alphaPercent == 0)
-                return Color.Black;
-
-            // 明るさ判定（輝度で計算）
-            double brightness = bg.GetBrightness(); // 0=黒, 1=白
-            if (brightness < 0.5)
-            {
-                // 背景が Dark 系（黒〜グレー） → Light 系に
-                return Color.White;
-            }
-            else
-            {
-                // 背景が Light 系（白〜グレー） → Dark 系に
-                return Color.Black;
-            }
-        }
-
-
         private static int Clamp01to100(int v) { return Math.Max(0, Math.Min(100, v)); }
 
         // ====== 終了処理 ======
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             Log.Info("Screen capture ended", "Capture");
+            DisposeScreenResources();
+            base.OnFormClosed(e);
+        }
+
+        // CloseScreen() intentionally hides and reuses the capture window. Only
+        // permanent Close/Dispose retires this singleton Settings subscription.
+        private void DisposeScreenResources()
+        {
+            if (_screenResourcesDisposed) return;
+            _screenResourcesDisposed = true;
+            if (_settingsChangedHandler != null)
+            {
+                Properties.Settings.Default.PropertyChanged -= _settingsChangedHandler;
+                _settingsChangedHandler = null;
+            }
             try { ma?.ReleaseScreenGate(); } catch { }
             DisposeCaptureSurface();
+            captureTopology = null;
 
             fnt?.Dispose();
             fnt = null;
@@ -1077,7 +1212,6 @@ namespace Kiritori
                 this.Icon = null;
             }
 
-            base.OnFormClosed(e);
         }
 
         private void DisposeCaptureSurface()
@@ -1252,7 +1386,7 @@ namespace Kiritori
                         sub,
                         copyToClipboard: true,
                         preprocess: true
-                    ).ConfigureAwait(false);
+                    );
 
                     if (string.IsNullOrEmpty(text))
                     {
@@ -1281,20 +1415,20 @@ namespace Kiritori
 
         public FixedSizeInputDialog()
         {
-            this.Text = "Fixed-size Capture";
+            this.Text = SR.T("Capture.FixedSize.Title", "Fixed-size Capture");
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false; this.MinimizeBox = false;
             this.StartPosition = FormStartPosition.CenterParent;
-            this.Font = new Font("Segoe UI", 9f, GraphicsUnit.Point);
+            UiFont.Bind(this, 9f);
             this.ClientSize = new Size(260, 110);
 
-            var lblW = new Label { Left = 12, Top = 16, Width = 20, Text = "W" };
+            var lblW = new Label { Left = 12, Top = 16, Width = 20, Text = SR.T("Capture.FixedSize.Width", "W") };
             _w.SetBounds(40, 12, 80, 24); _w.Minimum = 10; _w.Maximum = 9999; _w.Value = 640;
-            var lblH = new Label { Left = 132, Top = 16, Width = 20, Text = "H" };
+            var lblH = new Label { Left = 132, Top = 16, Width = 28, Text = SR.T("Capture.FixedSize.Height", "H") };
             _h.SetBounds(160, 12, 80, 24); _h.Minimum = 10; _h.Maximum = 9999; _h.Value = 360;
 
             _ok.Text = "OK"; _ok.SetBounds(84, 64, 70, 28); _ok.DialogResult = DialogResult.OK;
-            _cancel.Text = "Cancel"; _cancel.SetBounds(164, 64, 76, 28); _cancel.DialogResult = DialogResult.Cancel;
+            _cancel.Text = SR.T("Text.BtnCancel", "Cancel"); _cancel.SetBounds(164, 64, 76, 28); _cancel.DialogResult = DialogResult.Cancel;
 
             this.AcceptButton = _ok; this.CancelButton = _cancel;
             this.Controls.AddRange(new Control[] { lblW, _w, lblH, _h, _ok, _cancel });

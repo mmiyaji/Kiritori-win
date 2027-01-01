@@ -1,7 +1,8 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
-using System.Runtime.Serialization.Json;
+using System.Runtime.Serialization;
 
 namespace Kiritori.Services.Extensions
 {
@@ -11,30 +12,36 @@ namespace Kiritori.Services.Extensions
         {
             var list = new List<ExtensionManifest>();
             var asm = Assembly.GetExecutingAssembly();
-            var names = asm.GetManifestResourceNames();
 
-            foreach (var res in names)
+            foreach (var res in asm.GetManifestResourceNames())
             {
                 if (!res.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) continue;
-
-                // ThirdPartyManifests または EmbeddedManifests のどちらでもOK
                 if (!(res.IndexOf(".ThirdPartyManifests.", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     res.IndexOf(".EmbeddedManifests.", StringComparison.OrdinalIgnoreCase) >= 0))
                     continue;
 
-                try
-                {
-                    using (var s = asm.GetManifestResourceStream(res))
-                    {
-                        if (s == null) continue;
-                        var ser = new DataContractJsonSerializer(typeof(ExtensionManifest));
-                        var m = (ExtensionManifest)ser.ReadObject(s);
-                        if (m != null) list.Add(m);
-                    }
-                }
-                catch { /* 破損はスキップ */ }
+                using (var stream = asm.GetManifestResourceStream(res))
+                    list.Add(ParseManifest(stream, res));
             }
             return list;
+        }
+
+        // A damaged authoritative resource is an invalid catalog, not an absent
+        // package: omitting it could silently select a historical lower pin.
+        internal static ExtensionManifest ParseManifest(Stream stream, string resourceName)
+        {
+            if (stream == null) throw new InvalidDataException("Missing authoritative module manifest: " + resourceName);
+            try
+            {
+                var manifest = (ExtensionManifest)ExtensionManifest.Serializer().ReadObject(stream);
+                if (manifest == null || string.IsNullOrWhiteSpace(manifest.Id) || string.IsNullOrWhiteSpace(manifest.Kind))
+                    throw new InvalidDataException("Incomplete authoritative module manifest: " + resourceName);
+                return manifest;
+            }
+            catch (SerializationException ex)
+            {
+                throw new InvalidDataException("Malformed authoritative module manifest: " + resourceName, ex);
+            }
         }
     }
 }

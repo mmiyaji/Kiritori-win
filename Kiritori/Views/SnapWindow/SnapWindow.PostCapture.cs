@@ -1,4 +1,4 @@
-﻿using Kiritori.Helpers;
+using Kiritori.Helpers;
 using Kiritori.Services.Logging;
 using Kiritori.Services.Ocr;
 using System;
@@ -85,24 +85,23 @@ namespace Kiritori
 
         private bool SavePostCaptureImage(bool showOverlay)
         {
-            using (var imageToSave = GetCurrentBitmapClone())
+            try
             {
-                if (imageToSave == null) return false;
-
-                try
+                using (var imageToSave = GetCurrentBitmapClone())
                 {
+                    if (imageToSave == null) return false;
                     var path = ResolvePostCaptureSavePath();
-                    imageToSave.Save(path, System.Drawing.Imaging.ImageFormat.Png);
-                    if (showOverlay) ShowOverlay("SAVED");
+                    AtomicImageOutput.SavePng(imageToSave, path, overwrite: false);
+                    if (showOverlay) ShowNotice(SR.T("Overlay.Saved", "SAVED"), SnapNoticeKind.Success);
                     Log.Info("Post-capture image saved: " + path, "SnapWindow");
                     return true;
                 }
-                catch (Exception ex)
-                {
-                    Log.Debug("Post-capture save failed: " + ex.Message, "SnapWindow");
-                    if (showOverlay) ShowOverlay("SAVE FAILED");
-                    return false;
-                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("Post-capture save failed: " + ex.Message, "SnapWindow");
+                if (showOverlay && !IsDisposed && !Disposing) ShowNotice(SR.T("Overlay.SaveFailed", "SAVE FAILED"), SnapNoticeKind.Warning);
+                return false;
             }
         }
 
@@ -133,56 +132,65 @@ namespace Kiritori
 
         internal bool CopyCurrentImageToClipboard(bool showOverlay)
         {
-            using (var copy = GetCurrentBitmapClone())
+            try
             {
-                if (copy == null) return false;
-
-                try
+                using (var copy = GetCurrentBitmapClone())
                 {
+                    if (copy == null) return false;
                     Clipboard.SetImage(copy);
-                    if (showOverlay) ShowOverlay("COPIED");
+                    if (showOverlay) ShowNotice(SR.T("Overlay.Copied", "COPIED"), SnapNoticeKind.Success);
                     Log.Info("Annotated image copied to clipboard", "SnapWindow");
                     return true;
                 }
-                catch (Exception ex)
-                {
-                    Log.Debug("Clipboard copy failed: " + ex.Message, "SnapWindow");
-                    return false;
-                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("Clipboard copy failed: " + ex.Message, "SnapWindow");
+                if (showOverlay && !IsDisposed && !Disposing) ShowNotice(SR.T("Overlay.CopyFailed", "COPY FAILED"), SnapNoticeKind.Warning);
+                return false;
             }
         }
 
         internal bool CopyOriginalImageToClipboard(bool showOverlay)
         {
-            var source = main_image ?? _originalImage as System.Drawing.Bitmap;
-            if (source == null) return false;
-
-            using (var copy = new System.Drawing.Bitmap(source))
+            if (!CanOutputAnnotationGesture(allowInlineCommit: false)) return false;
+            try
             {
-                try
+                var source = main_image ?? _originalImage as System.Drawing.Bitmap;
+                if (source == null) return false;
+                using (var copy = new System.Drawing.Bitmap(source))
                 {
                     Clipboard.SetImage(copy);
-                    if (showOverlay) ShowOverlay("ORIGINAL COPIED");
+                    if (showOverlay) ShowNotice(SR.T("Overlay.OriginalCopied", "ORIGINAL COPIED"), SnapNoticeKind.Success);
                     Log.Info("Original image copied to clipboard", "SnapWindow");
                     return true;
                 }
-                catch (Exception ex)
-                {
-                    Log.Debug("Original clipboard copy failed: " + ex.Message, "SnapWindow");
-                    return false;
-                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("Original clipboard copy failed: " + ex.Message, "SnapWindow");
+                if (showOverlay && !IsDisposed && !Disposing) ShowNotice(SR.T("Overlay.CopyFailed", "COPY FAILED"), SnapNoticeKind.Warning);
+                return false;
             }
         }
 
         private async System.Threading.Tasks.Task<bool> RunPostCaptureOcrAsync(bool closeAfterSuccess)
         {
-            if (_ocrBusy) return false;
+            if (_ocrBusy || _textRecognitionRunning || !CanOutputAnnotationGesture()) return false;
 
-            using (var ocrCopy = GetCurrentBitmapClone())
+            System.Drawing.Bitmap captured;
+            try { captured = GetCurrentBitmapClone(); }
+            catch (Exception ex)
+            {
+                Log.Debug("OCR image preparation failed: " + ex.Message, "SnapWindow");
+                if (!IsDisposed && !Disposing) ShowNotice(SR.T("Overlay.OcrFailed", "OCR FAILED"), SnapNoticeKind.Warning);
+                return false;
+            }
+            using (var ocrCopy = captured)
             {
                 if (ocrCopy == null)
                 {
-                    ShowOverlay("NO IMAGE FOR OCR");
+                    ShowNotice(SR.T("Overlay.NoOcrImage", "NO IMAGE FOR OCR"), SnapNoticeKind.Warning);
                     return false;
                 }
 
@@ -191,12 +199,22 @@ namespace Kiritori
                 {
                     var text = await OcrFacade.RunAsync(
                         ocrCopy,
-                        copyToClipboard: true,
+                        copyToClipboard: false,
                         preprocess: true);
 
                     if (!string.IsNullOrEmpty(text))
                     {
-                        ShowOverlay("OCR RESULT COPIED");
+                        try
+                        {
+                            await OcrFacade.CopyTextToClipboardAsync(text);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Debug("OCR clipboard copy failed: " + ex.Message, "SnapWindow");
+                            ShowNotice(SR.T("Overlay.CopyFailed", "COPY FAILED"), SnapNoticeKind.Warning);
+                            return false;
+                        }
+                        ShowNotice(SR.T("Overlay.OcrCopied", "OCR RESULT COPIED"), SnapNoticeKind.Success);
                         if (Properties.Settings.Default.ShowNotificationOnOcr)
                             ShowOcrToast(text);
                         if (closeAfterSuccess && !IsDisposed)
@@ -204,13 +222,13 @@ namespace Kiritori
                         return true;
                     }
 
-                    ShowOverlay("OCR NOT DETECTED");
+                    ShowNotice(SR.T("Overlay.OcrNotDetected", "OCR NOT DETECTED"), SnapNoticeKind.Warning);
                     return false;
                 }
                 catch (Exception ex)
                 {
                     Log.Debug("RunPostCaptureOcrAsync error: " + ex.Message, "SnapWindow");
-                    ShowOverlay("OCR FAILED");
+                    ShowNotice(SR.T("Overlay.OcrFailed", "OCR FAILED"), SnapNoticeKind.Warning);
                     return false;
                 }
                 finally

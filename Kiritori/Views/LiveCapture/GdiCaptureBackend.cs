@@ -1,4 +1,4 @@
-﻿using Kiritori.Services.Logging;
+using Kiritori.Services.Logging;
 using Kiritori.Helpers;
 using System;
 using System.Diagnostics;
@@ -11,13 +11,33 @@ namespace Kiritori.Views.LiveCapture
     internal class GdiCaptureBackend : LiveCaptureBackend, IDisposable
     {
         public event Action<LiveCaptureFrameEventArgs> FrameArrived;
+        public event Action<Exception> CaptureFailed;
+        private CaptureSourceIdentity _sourceIdentity;
+        internal CaptureSourceIdentity SourceIdentity { set => _sourceIdentity = value; }
+        internal bool SourceStillMatches() => _sourceIdentity != null && _sourceIdentity.Matches(ResolvePhysical());
         private volatile int _maxFps = 15;
-        public int MaxFps { get => _maxFps; set => _maxFps = value; }
+        private readonly object _paceSync = new object();
+        private readonly FrameRateDeadline _deadline = new FrameRateDeadline(Stopwatch.Frequency);
+        public int MaxFps
+        {
+            get => _maxFps;
+            set
+            {
+                lock (_paceSync)
+                {
+                    int fps = LiveFrameDemand.NormalizePreviewFps(value);
+                    if (_maxFps == fps) return;
+                    _maxFps = fps;
+                    _deadline.Reset();
+                    Monitor.PulseAll(_paceSync);
+                }
+            }
+        }
         public bool TransferFrameOwnership { get; set; } = false;
 
         public IntPtr ExcludeWindow { get; set; } // 使わないなら未設定でOK
 
-        // CaptureRect は論理px（スクリーン座標）
+        // CaptureRect is in physical virtual-desktop pixels.
         private readonly object _rectLock = new object();
         private Rectangle _captureRect;
         public Rectangle CaptureRect
@@ -25,9 +45,15 @@ namespace Kiritori.Views.LiveCapture
             get { lock (_rectLock) return _captureRect; }
             set { lock (_rectLock) _captureRect = value; }
         }
-        public Rectangle CaptureRectPhysical { get; set; } = Rectangle.Empty;
+        private Rectangle _captureRectPhysical;
+        public Rectangle CaptureRectPhysical
+        {
+            get { lock (_rectLock) return _captureRectPhysical; }
+            set { lock (_rectLock) _captureRectPhysical = value; }
+        }
 
         private volatile bool _running;
+        internal bool IsCaptureRunning => _running;
         private Thread _thread;
 
         // バッファまわり（破棄と生成を同じロックで保護）
@@ -37,144 +63,176 @@ namespace Kiritori.Views.LiveCapture
 
         public void Start()
         {
-            if (_running) return;
-            _running = true;
-            _thread = new Thread(CaptureLoop) { IsBackground = true, Name = "GdiCaptureBackend" };
-            _thread.Start();
+            lock (_paceSync)
+            {
+                if (_running) return;
+                if (_thread != null && _thread.IsAlive)
+                    throw new InvalidOperationException("Previous GDI capture has not stopped.");
+                if (_sourceIdentity == null) _sourceIdentity = CaptureSourceIdentity.Capture(ResolvePhysical());
+                if (!_sourceIdentity.Matches(ResolvePhysical())) throw new CaptureSourceChangedException();
+                _deadline.Reset();
+                _running = true;
+                _thread = new Thread(CaptureLoop) { IsBackground = true, Name = "GdiCaptureBackend" };
+                _thread.Start();
+            }
         }
 
         public void Stop()
         {
-            _running = false;
-            var t = _thread;
-            if (t != null && t.IsAlive)
+            Thread t;
+            lock (_paceSync)
+            {
+                _running = false;
+                Monitor.PulseAll(_paceSync);
+                t = _thread;
+            }
+            if (t != null && t.IsAlive && !ReferenceEquals(t, Thread.CurrentThread))
             {
                 try { t.Join(500); } catch { /* ignore */ }
             }
-            _thread = null;
+            lock (_paceSync)
+            {
+                if (ReferenceEquals(t, _thread) && (t == null || !t.IsAlive))
+                    _thread = null;
+            }
+        }
+
+        private bool WaitForFrameSlot()
+        {
+            lock (_paceSync)
+            {
+                while (_running)
+                {
+                    int fps = _maxFps;
+                    long now = Stopwatch.GetTimestamp();
+                    if (_deadline.TryTake(now, fps)) return true;
+                    Monitor.Wait(_paceSync, Math.Max(1, _deadline.DelayMilliseconds(now, fps)));
+                }
+                return false;
+            }
+        }
+
+        private void WaitForRetry(int ms)
+        {
+            lock (_paceSync)
+                if (_running) Monitor.Wait(_paceSync, ms);
         }
 
         private void CaptureLoop()
         {
+            long lastWarning = long.MinValue;
+            long unavailableSince = -1;
             try
             {
-                while (_running)
+                while (WaitForFrameSlot())
                 {
-                    var loopStart = Stopwatch.StartNew();
-                    Rectangle rLogical;
-                    lock (_rectLock) rLogical = _captureRect;
-
-                    if (rLogical.Width <= 0 || rLogical.Height <= 0)
-                    {
-                        Thread.Sleep(50);
-                        continue;
-                    }
-
-                    // var rPhysical = DpiUtil.LogicalToPhysical(rLogical);
-                    var rPhysical = ResolvePhysical();
-
-                    // バッファを確実に用意
-                    EnsureBuffers(rPhysical.Size);
-
-                    IntPtr desktopWnd = NativeMethods.GetDesktopWindow();
-                    IntPtr hdcSrc = IntPtr.Zero;
-                    IntPtr hdcDst = IntPtr.Zero;
-
+                    Bitmap frame = null;
                     try
                     {
-                        hdcSrc = NativeMethods.GetWindowDC(desktopWnd);
-                        if (hdcSrc == IntPtr.Zero) { Thread.Sleep(5); continue; }
-
-                        // Graphics/HDC を安全に取得
-                        lock (_bufLock)
+                        var physical = ResolvePhysical();
+                        if (physical.Width <= 0 || physical.Height <= 0) throw new CaptureSourceChangedException();
+                        // Do not publish a previous buffer when a desktop DC
+                        // or BitBlt fails (e.g. during a topology change).
+                        if (!_sourceIdentity.Matches(physical)) throw new CaptureSourceChangedException();
+                        frame = CaptureFrame(physical);
+                        if (!_sourceIdentity.Matches(physical)) throw new CaptureSourceChangedException();
+                        if (frame == null)
                         {
-                            if (_g == null || _buffer == null || _buffer.Width != rPhysical.Width || _buffer.Height != rPhysical.Height)
-                            {
-                                // 破棄直後やサイズ変更の競合。次ループで再準備。
-                                continue;
-                            }
-
-                            hdcDst = _g.GetHdc();
+                            // Unlike event-based WGC, a GDI attempt is explicit:
+                            // an unchanged screen still returns a valid bitmap.
+                            if (CaptureFailureExpired(ref unavailableSince))
+                                throw new CaptureUnavailableException("GDI could not acquire a frame.");
+                            WaitForRetry(50);
+                            continue;
                         }
-                        if (Log.IsEnabled(LogLevel.Trace))
-                            Log.Trace($"[Backend] BitBlt from Phys={rPhysical}  size={rPhysical.Width}x{rPhysical.Height}", "LivePreview");
-
-                        // コピー
-                        NativeMethods.BitBlt(hdcDst, 0, 0, rPhysical.Width, rPhysical.Height,
-                                            hdcSrc, rPhysical.X, rPhysical.Y, NativeMethods.SRCCOPY);
+                        unavailableSince = -1;
+                        if (!_running) continue;
+                        var handler = FrameArrived;
+                        if (handler != null)
+                        {
+                            bool transfer = TransferFrameOwnership;
+                            var published = frame;
+                            if (transfer) frame = null;
+                            handler.Invoke(new LiveCaptureFrameEventArgs(published, transfer));
+                        }
                     }
-                    catch
+                    catch (Exception ex) when (ex is CaptureSourceChangedException || ex is CaptureUnavailableException)
                     {
-                        // 例外時は少し待って次ループ
-                        Thread.Sleep(5);
+                        Log.Warn(ex.Message, "LivePreview");
+                        try { CaptureFailed?.Invoke(ex); }
+                        catch (Exception callbackError) { Log.Warn("GDI capture failure notification: " + callbackError.Message, "LivePreview"); }
+                        break;
                     }
-                    finally
+                    catch (Exception ex)
                     {
-                        if (hdcDst != IntPtr.Zero)
+                        if (CaptureFailureExpired(ref unavailableSince))
                         {
-                            lock (_bufLock)
-                            {
-                                // _g が null でない時だけ ReleaseHdc
-                                if (_g != null) _g.ReleaseHdc(hdcDst);
-                            }
+                            try { CaptureFailed?.Invoke(new CaptureUnavailableException("GDI capture failed repeatedly: " + ex.Message)); }
+                            catch (Exception callbackError) { Log.Warn("GDI capture failure notification: " + callbackError.Message, "LivePreview"); }
+                            break;
                         }
-                        if (hdcSrc != IntPtr.Zero) NativeMethods.ReleaseDC(desktopWnd, hdcSrc);
+                        long now = Stopwatch.GetTimestamp();
+                        if (lastWarning == long.MinValue || now - lastWarning >= Stopwatch.Frequency * 2L)
+                        {
+                            Log.Warn("GDI capture failed: " + ex.Message, "LivePreview");
+                            lastWarning = now;
+                        }
+                        WaitForRetry(50);
                     }
+                    finally { frame?.Dispose(); }
 
-                    // フレーム通知（サブスクライバがいる場合のみクローン）
-                    var handler = FrameArrived;
-                    if (handler != null)
-                    {
-                        Bitmap toSend = null;
-                        lock (_bufLock)
-                        {
-                            if (_buffer != null)
-                                toSend = (Bitmap)_buffer.Clone();
-                        }
-                        if (toSend != null)
-                        {
-                            bool transfersOwnership = TransferFrameOwnership;
-                            var args = new LiveCaptureFrameEventArgs(toSend, transfersOwnership);
-                            if (transfersOwnership)
-                            {
-                                handler.Invoke(args);
-                            }
-                            else
-                            {
-                                try { handler.Invoke(args); }
-                                finally { toSend.Dispose(); }
-                            }
-                        }
-                    }
-
-                    SleepForFrameBudget(loopStart);
+                    // Unlimited means no application FPS cap, but yield rather
+                    // than monopolizing a core while the source is unchanged.
+                    if (_maxFps == 0) WaitForRetry(1);
                 }
             }
-            catch
+            finally
             {
-                // TODO: ログ
+                try { DisposeBuffers(); }
+                finally { lock (_paceSync) _running = false; }
             }
         }
 
-        private void SleepForFrameBudget(Stopwatch loopStart)
+        internal static bool CaptureFailureExpired(ref long firstFailedTick)
         {
-            int fps = MaxFps;
-            if (fps <= 0)
-            {
-                Thread.Sleep(1);
-                return;
-            }
+            long now = Stopwatch.GetTimestamp();
+            if (firstFailedTick < 0) firstFailedTick = now;
+            return now - firstFailedTick >= 2L * Stopwatch.Frequency;
+        }
 
-            int targetMs = Math.Max(1, 1000 / fps);
-            int remainingMs = targetMs - (int)loopStart.ElapsedMilliseconds;
-            if (remainingMs > 0)
-                Thread.Sleep(remainingMs);
+        private Bitmap CaptureFrame(Rectangle physical)
+        {
+            var handler = FrameArrived;
+            if (handler == null) return null;
+            IntPtr desktop = NativeMethods.GetDesktopWindow();
+            IntPtr source = NativeMethods.GetWindowDC(desktop);
+            if (source == IntPtr.Zero) return null;
+            try
+            {
+                // Serialize buffer/HDC lifetime with DisposeBuffers. Never
+                // allow disposal while the HDC is still in use.
+                lock (_bufLock)
+                {
+                    if (!_running) return null;
+                    EnsureBuffers(physical.Size);
+                    IntPtr target = _g.GetHdc();
+                    bool success;
+                    try
+                    {
+                        success = NativeMethods.BitBlt(target, 0, 0, physical.Width, physical.Height,
+                            source, physical.X, physical.Y, NativeMethods.SRCCOPY);
+                    }
+                    finally { _g.ReleaseHdc(target); }
+                    if (!success) return null;
+                    return (Bitmap)_buffer.Clone();
+                }
+            }
+            finally { NativeMethods.ReleaseDC(desktop, source); }
         }
 
         private Rectangle ResolvePhysical()
         {
-            if (!CaptureRectPhysical.IsEmpty) return CaptureRectPhysical;
-            return DpiUtil.LogicalToPhysical(CaptureRect);
+            lock (_rectLock) return !_captureRectPhysical.IsEmpty ? _captureRectPhysical : _captureRect;
         }
 
         private void EnsureBuffers(Size size)
@@ -205,8 +263,9 @@ namespace Kiritori.Views.LiveCapture
 
         public void Dispose()
         {
-            Stop();            // ← スレッド停止を先に
-            DisposeBuffers();  // ← その後でバッファ破棄
+            // The capture worker owns the native buffer through final cleanup.
+            // If a native call stalls, the UI does not wait for its buffer lock.
+            Stop();
         }
 
         private static class NativeMethods
@@ -221,47 +280,5 @@ namespace Kiritori.Views.LiveCapture
                                             IntPtr hdcSrc, int nXSrc, int nYSrc, int dwRop);
         }
 
-        internal static class DpiUtil
-        {
-            [DllImport("Shcore.dll")] private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
-            [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
-            private const int MDT_EFFECTIVE_DPI = 0;
-            private const uint MONITOR_DEFAULTTONEAREST = 2;
-
-            [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
-
-            private static uint GetEffectiveDpiAt(int x, int y)
-            {
-                var mon = MonitorFromPoint(new POINT { X = x, Y = y }, MONITOR_DEFAULTTONEAREST);
-                uint dx, dy;
-                if (GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, out dx, out dy) == 0 && dx != 0) return dx;
-                return 96;
-            }
-
-            public static Rectangle LogicalToPhysical(Rectangle logical)
-            {
-                var dpi = GetEffectiveDpiAt(logical.Left, logical.Top);
-                float s = dpi / 96f;
-                return new Rectangle(
-                    (int)Math.Round(logical.Left * s),
-                    (int)Math.Round(logical.Top * s),
-                    (int)Math.Round(logical.Width * s),
-                    (int)Math.Round(logical.Height * s)
-                );
-            }
-
-            public static Rectangle PhysicalToLogical(Rectangle physical)
-            {
-                var dpi = GetEffectiveDpiAt(physical.Left, physical.Top);
-                float s = dpi / 96f;
-                return new Rectangle(
-                    (int)Math.Round(physical.Left / s),
-                    (int)Math.Round(physical.Top / s),
-                    (int)Math.Round(physical.Width / s),
-                    (int)Math.Round(physical.Height / s)
-                );
-            }
-
-        }
     }
 }

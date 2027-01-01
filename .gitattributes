@@ -17,3 +17,7 @@
 /Kiritori/Properties/Settings.Designer.cs -text
 
 *.dll binary
+
+# Keep original upstream attribution and icon bytes for release digest checks.
+/Kiritori/ThirdParty/**/*.txt -text !eol
+/Kiritori/resources/*.svg -text !eol

@@ -16,12 +16,19 @@ namespace Kiritori.Views.LiveCapture
         private readonly Icon _baseIcon;          // 元のアイコン
         private LiveBadgeState _state = LiveBadgeState.None;
         private bool _disposed;
+        // Keep one cache generation (current monitor size/theme) only. This
+        // bounds native icon handles to the five possible badge states.
         private readonly Dictionary<string, Icon> _cache = new Dictionary<string, Icon>();
+        private string _cacheGeneration;
+        private int _dpi;
 
         public TitleIconBadger(Form form)
         {
             _form = form ?? throw new ArgumentNullException(nameof(form));
             _baseIcon = _form.Icon;               // null可
+            _dpi = Math.Max(1, _form.DeviceDpi);
+            _form.DpiChanged += OnDpiChanged;
+            _form.SystemColorsChanged += OnSystemColorsChanged;
         }
 
         public void SetState(LiveBadgeState state)
@@ -32,20 +39,63 @@ namespace Kiritori.Views.LiveCapture
             Apply();
         }
 
+        private void OnDpiChanged(object sender, DpiChangedEventArgs e)
+        {
+            _dpi = Math.Max(1, e.DeviceDpiNew);
+            Apply();
+        }
+
+        private void OnSystemColorsChanged(object sender, EventArgs e)
+        {
+            Apply();
+        }
+
+        private static Size GetSmallIconSize(int dpi)
+        {
+            // SystemInformation.SmallIconSize alone follows system rather
+            // than per-window monitor DPI on mixed-scaling desktops.
+            try
+            {
+                int w = GetSystemMetricsForDpi(49, (uint)dpi); // SM_CXSMICON
+                int h = GetSystemMetricsForDpi(50, (uint)dpi); // SM_CYSMICON
+                if (w > 0 && h > 0) return new Size(w, h);
+            }
+            catch (EntryPointNotFoundException) { }
+            // The native API is available on the supported Windows 11 OS.
+            int side = Math.Max(6, (int)Math.Round(16 * dpi / 96f));
+            return new Size(side, side);
+        }
+
         private void Apply()
         {
             if (_disposed || _form.IsDisposed) return;
-
-            var size = SystemInformation.SmallIconSize;
-            var ico = BuildIconForSizeAndState(size, _state) ?? _baseIcon;
-
+            var size = GetSmallIconSize(_dpi);
+            bool hc = SystemInformation.HighContrast;
+            string generation = $"{size.Width}x{size.Height}-{hc}-{SystemColors.Window.ToArgb()}-{SystemColors.WindowText.ToArgb()}";
+            var ico = _state == LiveBadgeState.None ? _baseIcon
+                : BuildIconForSizeAndState(size, _state, generation) ?? _baseIcon;
             if (!ReferenceEquals(_form.Icon, ico))
                 _form.Icon = ico;
+
+            // Swap before releasing previous generation's native handles.
+            if (_cacheGeneration != generation)
+            {
+                var previous = new List<string>();
+                foreach (var key in _cache.Keys)
+                    if (!key.StartsWith(generation + ":", StringComparison.Ordinal))
+                        previous.Add(key);
+                foreach (var key in previous)
+                {
+                    _cache[key].Dispose();
+                    _cache.Remove(key);
+                }
+                _cacheGeneration = generation;
+            }
         }
 
-        private Icon BuildIconForSizeAndState(Size size, LiveBadgeState state)
+        private Icon BuildIconForSizeAndState(Size size, LiveBadgeState state, string generation)
         {
-            var key = $"{size.Width}x{size.Height}-{state}";
+            var key = $"{generation}:{state}";
             if (_cache.TryGetValue(key, out var cached)) return cached;
 
             using (var bmp = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
@@ -83,6 +133,8 @@ namespace Kiritori.Views.LiveCapture
         {
             if (_disposed) return;
             _disposed = true;
+            _form.DpiChanged -= OnDpiChanged;
+            _form.SystemColorsChanged -= OnSystemColorsChanged;
 
             if (!_form.IsDisposed) _form.Icon = _baseIcon;
 
@@ -99,64 +151,72 @@ namespace Kiritori.Views.LiveCapture
         private static void DrawBadge(Graphics g, Size size, LiveBadgeState state)
         {
             if (state == LiveBadgeState.None) return;
-
-            var w = size.Width; var h = size.Height;
-            float d = Math.Max(6f, Math.Min(w, h) * 0.5f);
-            float margin = Math.Max(1f, d * 0.12f);
-            float x = w - d - margin;
-            float y = h - d - margin;
-
-            using (var sb = new SolidBrush(Color.FromArgb(140, 0, 0, 0)))
-                g.FillEllipse(sb, x + 1, y + 1, d, d);
-
-            using (var pen = new Pen(Color.FromArgb(230, 255, 240, 240), Math.Max(1f, d * 0.08f)))
+            // A compact opaque backplate with a contrasting silhouette:
+            // green play triangle vs red record dot, pause bars, stop square.
+            // The states remain distinguishable even without color.
+            float d = Math.Max(6f, Math.Min(size.Width, size.Height) * 0.59f);
+            float margin = Math.Max(1f, d * 0.10f);
+            float x = size.Width - d - margin, y = size.Height - d - margin;
+            float cx = x + d / 2f, cy = y + d / 2f;
+            bool highContrast = SystemInformation.HighContrast;
+            Color back, foreground;
+            switch (state)
             {
+                case LiveBadgeState.Recording:
+                    back = Color.FromArgb(190, 31, 42);
+                    foreground = Color.White;
+                    break;
+                case LiveBadgeState.Rendering:
+                    back = Color.FromArgb(20, 122, 65);
+                    foreground = Color.White;
+                    break;
+                case LiveBadgeState.Paused:
+                    back = Color.FromArgb(255, 201, 44);
+                    foreground = Color.FromArgb(70, 52, 0);
+                    break;
+                default:
+                    back = Color.FromArgb(80, 84, 90);
+                    foreground = Color.White;
+                    break;
+            }
+            if (highContrast)
+            {
+                back = SystemColors.Window;
+                foreground = SystemColors.WindowText;
+            }
+            using (var plate = new SolidBrush(back))
+            using (var stroke = new Pen(highContrast ? SystemColors.WindowText : Color.White, Math.Max(0.8f, d * 0.075f)))
+            using (var glyph = new SolidBrush(foreground))
+            {
+                g.FillEllipse(plate, x, y, d, d);
+                g.DrawEllipse(stroke, x, y, d, d);
                 switch (state)
                 {
-                    case LiveBadgeState.Recording:
-                        using (var br = new SolidBrush(Color.FromArgb(230, 220, 30, 38))) // 赤
-                            g.FillEllipse(br, x, y, d, d);
-                        g.DrawEllipse(pen, x, y, d, d);
-                        break;
-
                     case LiveBadgeState.Rendering:
-                        using (var br = new SolidBrush(Color.FromArgb(230, 40, 190, 90))) // 緑
-                            g.FillEllipse(br, x, y, d, d);
-                        g.DrawEllipse(pen, x, y, d, d);
+                        g.FillPolygon(glyph, new[] {
+                            new PointF(cx - d * 0.17f, cy - d * 0.25f),
+                            new PointF(cx + d * 0.25f, cy),
+                            new PointF(cx - d * 0.17f, cy + d * 0.25f) });
                         break;
-
+                    case LiveBadgeState.Recording:
+                        float dot = d * 0.50f;
+                        g.FillEllipse(glyph, cx - dot / 2f, cy - dot / 2f, dot, dot);
+                        break;
                     case LiveBadgeState.Paused:
-                        using (var br = new SolidBrush(Color.FromArgb(235, 255, 200, 0))) // 黄
-                            g.FillEllipse(br, x, y, d, d);
-
-                        float barW = d * 0.22f;
-                        float barGap = d * 0.14f;
-                        float barH = d * 0.60f;
-                        float cx = x + d / 2f;
-                        float top = y + (d - barH) / 2f;
-                        using (var br2 = new SolidBrush(Color.FromArgb(230, 80, 60, 0)))
-                        {
-                            g.FillRectangle(br2, cx - barGap / 2f - barW, top, barW, barH);
-                            g.FillRectangle(br2, cx + barGap / 2f, top, barW, barH);
-                        }
-                        g.DrawEllipse(pen, x, y, d, d);
+                        float bar = d * 0.16f, gap = d * 0.13f, height = d * 0.48f;
+                        g.FillRectangle(glyph, cx - gap / 2f - bar, cy - height / 2f, bar, height);
+                        g.FillRectangle(glyph, cx + gap / 2f, cy - height / 2f, bar, height);
                         break;
-
                     case LiveBadgeState.Stopped:
-                        using (var br = new SolidBrush(Color.FromArgb(220, 120, 120, 120))) // 灰色
-                            g.FillEllipse(br, x, y, d, d);
-
-                        float sq = d * 0.46f;
-                        float sx = x + (d - sq) / 2f;
-                        float sy = y + (d - sq) / 2f;
-                        using (var br2 = new SolidBrush(Color.FromArgb(245, 70, 70, 70)))
-                            g.FillRectangle(br2, sx, sy, sq, sq);
-
-                        g.DrawEllipse(pen, x, y, d, d);
+                        float square = d * 0.43f;
+                        g.FillRectangle(glyph, cx - square / 2f, cy - square / 2f, square, square);
                         break;
                 }
             }
         }
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetricsForDpi(int index, uint dpi);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);

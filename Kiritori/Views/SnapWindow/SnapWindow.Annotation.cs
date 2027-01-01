@@ -10,8 +10,8 @@ namespace Kiritori
 {
     public partial class SnapWindow
     {
-        private const int AnnotationArrowHandleRadius = 10;
-        private const int AnnotationRectangleHandleRadius = 10;
+        private const int AnnotationHandleHitRadiusLogical = 10;
+        private const int AnnotationHandleVisualRadiusLogical = 4;
         private enum AnnotationTool
         {
             Move,
@@ -20,6 +20,9 @@ namespace Kiritori
             Text,
             Step,
             Mosaic,
+            Ellipse,
+            Pen,
+            Highlighter,
         }
 
         private enum AnnotationArrowStyle
@@ -28,6 +31,7 @@ namespace Kiritori
             Double,
             Line,
             Tapered,
+            Block,
         }
         private enum AnnotationRectangleStyle
         {
@@ -42,6 +46,9 @@ namespace Kiritori
             Text,
             Step,
             Mosaic,
+            Ellipse,
+            Pen,
+            Highlighter,
         }
 
         private enum AnnotationInteraction
@@ -88,6 +95,7 @@ namespace Kiritori
         private int _annotationEditOriginFontSize;
         private Point _annotationEditOriginStart;
         private Point _annotationEditOriginEnd;
+        private Point _annotationEditOriginStrokeOffset;
         private ToolStripMenuItem _annotationModeMenuItem;
         private ToolStripMenuItem _annotationClearMenuItem;
         private ToolStripMenuItem _annotationUndoMenuItem;
@@ -110,11 +118,33 @@ namespace Kiritori
         private int _annotationStrokeWidth = 2;
         private Color _annotationStrokeColor = Color.FromArgb(255, 255, 138, 61);
         private Color _annotationFillColor = Color.FromArgb(48, 255, 138, 61);
-        private AnnotationArrowStyle _annotationArrowStyle = AnnotationArrowStyle.Single;
+        private AnnotationArrowStyle _annotationArrowStyle = ReadAnnotationArrowStyle();
+
+        private static AnnotationArrowStyle ReadAnnotationArrowStyle()
+        {
+            var raw = Properties.Settings.Default.AnnotationArrowStyle;
+            return Enum.TryParse(raw, out AnnotationArrowStyle style) && Enum.IsDefined(typeof(AnnotationArrowStyle), style)
+                ? style : AnnotationArrowStyle.Tapered;
+        }
+
+        private static void RememberAnnotationArrowStyle(AnnotationArrowStyle style)
+        {
+            try
+            {
+                var settings = Properties.Settings.Default;
+                var value = style.ToString();
+                if (settings.AnnotationArrowStyle == value) return;
+                settings.AnnotationArrowStyle = value;
+                settings.Save();
+            }
+            catch (Exception ex) { Log.Warn("Could not remember annotation arrow style: " + ex.Message, "Annotation"); }
+        }
         private AnnotationRectangleStyle _annotationRectangleStyle = AnnotationRectangleStyle.Filled;
 
         private void ResetAnnotations()
         {
+            ReleaseResizePreviewCache(restoreSource: true);
+            RemoveInlineTextEditor();
             CancelAnnotationDrag();
             _annotations.Clear();
             ClearAnnotationHistory();
@@ -132,13 +162,16 @@ namespace Kiritori
             var clone = new Bitmap(source);
             if (_annotations.Count == 0) return clone;
 
-            using (var g = Graphics.FromImage(clone))
+            try
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                RenderAnnotationsToImage(g, includePreview: false);
+                using (var g = Graphics.FromImage(clone))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    RenderAnnotationsToImage(g, includePreview: false);
+                }
+                return clone;
             }
-
-            return clone;
+            catch { clone.Dispose(); throw; }
         }
 
         private void ToggleAnnotationMode()
@@ -149,7 +182,10 @@ namespace Kiritori
 
         private void EnterAnnotationMode()
         {
+            if (_isResizing || _isResizeInteractive) return;
+            EndTextSelection();
             _annotationMode = true;
+            ResetHoverAction();
             ResetTransientAnnotationState();
             DetachStandardMouseHandlers();
             SetAnnotationPaletteVisible(true);
@@ -162,6 +198,8 @@ namespace Kiritori
 
         private void ExitAnnotationMode(bool silent = false)
         {
+            if (silent) RemoveInlineTextEditor();
+            else if (!CommitInlineText()) return;
             CancelAnnotationDrag();
             _annotationMode = false;
             ResetTransientAnnotationState();
@@ -186,9 +224,11 @@ namespace Kiritori
 
         private void SetAnnotationTool(AnnotationTool tool)
         {
+            if (!CommitInlineText()) { RefreshAnnotationUi(); return; }
             CancelAnnotationDrag();
             _annotationTool = tool;
             _selectedAnnotationIndex = -1;
+            ClearHoveredAnnotation();
             _annotationPreview = null;
             UpdateAnnotationCursor();
             RefreshAnnotationUi();
@@ -215,6 +255,7 @@ namespace Kiritori
 
         private void SetAnnotationColor(Color strokeColor, Color fillColor)
         {
+            if (!CommitInlineText()) return;
             BeginAnnotationHistoryChange();
             var selected = GetSelectedAnnotation();
             if (selected != null)
@@ -245,6 +286,8 @@ namespace Kiritori
                         selected.ArrowStyle = style;
                 },
                 () => _annotationArrowStyle = style);
+            // Explicit choice also becomes the last drawing style for this editor.
+            _annotationArrowStyle = style;
 
             ApplyToPreviewShape(preview =>
             {
@@ -262,7 +305,7 @@ namespace Kiritori
             ApplyToSelectedShapeOrDefaults(
                 selected =>
                 {
-                    if (selected.Kind != AnnotationShapeKind.Rectangle) return;
+                    if (!IsRectangleLike(selected.Kind)) return;
                     selected.RectangleStyle = style;
                     selected.FillColor = ResolveRectangleFillColor(style, selected.StrokeColor);
                 },
@@ -274,7 +317,7 @@ namespace Kiritori
 
             ApplyToPreviewShape(preview =>
             {
-                if (preview.Kind != AnnotationShapeKind.Rectangle) return;
+                if (!IsRectangleLike(preview.Kind)) return;
                 preview.RectangleStyle = style;
                 preview.FillColor = ResolveRectangleFillColor(style, preview.StrokeColor);
             });
@@ -285,6 +328,7 @@ namespace Kiritori
 
         private void ClearAnnotations()
         {
+            CancelInlineText();
             CancelAnnotationDrag();
             if (_annotations.Count == 0) return;
             BeginAnnotationHistoryChange();
@@ -293,11 +337,11 @@ namespace Kiritori
             _annotationPreview = null;
             CommitAnnotationHistoryChange();
             RefreshAnnotationUi();
-            ShowOverlay("ANNOTATIONS CLEARED");
         }
 
         private void DeleteSelectedAnnotation()
         {
+            CancelInlineText();
             if (_annotationDragging) CancelAnnotationDrag();
             if (_selectedAnnotationIndex < 0 || _selectedAnnotationIndex >= _annotations.Count) return;
             BeginAnnotationHistoryChange();
@@ -333,7 +377,7 @@ namespace Kiritori
             _annotationFillColor = shape.FillColor;
             if (shape.Kind == AnnotationShapeKind.Arrow)
                 _annotationArrowStyle = shape.ArrowStyle;
-            else if (shape.Kind == AnnotationShapeKind.Rectangle)
+            else if (IsRectangleLike(shape.Kind))
                 _annotationRectangleStyle = shape.RectangleStyle;
             else if (shape.Kind == AnnotationShapeKind.Text)
             {
@@ -367,7 +411,7 @@ namespace Kiritori
 
         private Color ResolveShapeFillColor(AnnotationShape shape, Color requestedFillColor)
         {
-            return shape.Kind == AnnotationShapeKind.Rectangle && shape.RectangleStyle == AnnotationRectangleStyle.Outline
+            return IsRectangleLike(shape.Kind) && shape.RectangleStyle == AnnotationRectangleStyle.Outline
                 ? Color.Transparent
                 : requestedFillColor;
         }
@@ -388,6 +432,7 @@ namespace Kiritori
 
         private void RefreshAnnotationUi()
         {
+            PruneMosaicCache();
             UpdateAnnotationMenuState();
             pictureBox1?.Invalidate();
         }
@@ -413,36 +458,45 @@ namespace Kiritori
         private void PictureBox1_MouseDownAnnotations(object sender, MouseEventArgs e)
         {
             if (!_annotationMode || e.Button != MouseButtons.Left) return;
-            if (!_closeBtnRect.IsEmpty && _closeBtnRect.Contains(e.Location)) return;
 
             HandleAnnotationMouseDown(sender, e);
         }
 
         private void HandleAnnotationMouseDown(object sender, MouseEventArgs e)
         {
+            // Clicking outside completes text; a second deliberate click starts drawing.
+            if (_inlineTextEditor != null) { CommitInlineText(); return; }
+            StopZoomForPointerGesture();
             Point imagePoint;
-            if (!TryClientToImagePoint(e.Location, out imagePoint))
-            {
-                if (_annotationTool == AnnotationTool.Move)
-                    pictureBox1_MouseDown(sender, e);
-                return;
-            }
-
-            int hitIndex;
-            AnnotationHandle hitHandle;
-            if (TryHitAnnotation(imagePoint, out hitIndex, out hitHandle))
-            {
-                BeginAnnotationEdit(hitIndex, hitHandle, imagePoint);
-                return;
-            }
-
+            bool inImage = TryClientToImagePoint(e.Location, out imagePoint);
             if (_annotationTool == AnnotationTool.Move)
             {
+                if (TryHitAnnotation(e.Location, out int hitIndex, out AnnotationHandle hitHandle))
+                {
+                    // Selected handles may extend into a letterbox margin.
+                    if (inImage || TryClientToImagePointClamped(e.Location, out imagePoint))
+                        BeginAnnotationEdit(hitIndex, hitHandle, imagePoint);
+                    return;
+                }
+                if (inImage)
+                {
+                    _selectedAnnotationIndex = -1;
+                    RefreshAnnotationUi();
+                }
                 pictureBox1_MouseDown(sender, e);
                 return;
             }
 
-            if (TryHandleSpecialAnnotationMouseDown(imagePoint)) return;
+            // Drawing tools retain their intent even when the new shape overlaps
+            // an existing annotation. Only Select mode manipulates existing shapes.
+            if (!inImage) return;
+            _selectedAnnotationIndex = -1;
+            if (TryHandleSpecialAnnotationMouseDown(imagePoint))
+            {
+                _selectedAnnotationIndex = -1;
+                RefreshAnnotationUi();
+                return;
+            }
             BeginAnnotationCreate(imagePoint);
         }
 
@@ -496,6 +550,7 @@ namespace Kiritori
             _annotationEditOriginFontSize = shape.FontSize;
             _annotationEditOriginStart = shape.Start;
             _annotationEditOriginEnd = shape.End;
+            _annotationEditOriginStrokeOffset = shape.StrokeOffset;
             UpdateAnnotationMenuState();
         }
 
@@ -524,6 +579,8 @@ namespace Kiritori
         {
             if (_annotationPreview != null && IsAnnotationShapeUsable(_annotationPreview))
             {
+                if (_annotationPreview.StrokePoints is List<Point> points)
+                    _annotationPreview.StrokePoints = points.ToArray();
                 FinalizeCreatedAnnotation(_annotationPreview);
             }
 
@@ -533,11 +590,9 @@ namespace Kiritori
         private void FinalizeCreatedAnnotation(AnnotationShape shape)
         {
             _annotations.Add(shape);
-            _selectedAnnotationIndex = _annotations.Count - 1;
-            SyncAnnotationDefaultsFromShape(shape);
+            _selectedAnnotationIndex = -1;
             UpdateAnnotationMenuState();
-            ShowOverlay(_annotationTool == AnnotationTool.Arrow ? "ARROW ADDED" :
-                _annotationTool == AnnotationTool.Mosaic ? "MOSAIC ADDED" : "RECT ADDED");
+            // The drawn annotation is immediate feedback; keep the canvas unobscured.
             Log.Info("Annotation added: " + shape.Kind, "SnapWindow");
         }
 
@@ -582,7 +637,22 @@ namespace Kiritori
         {
             if (_annotationInteraction != AnnotationInteraction.Create) return false;
             if (_annotationPreview != null)
-                _annotationPreview.End = imagePoint;
+            {
+                if (IsStrokeKind(_annotationPreview.Kind))
+                {
+                    if (!AppendStrokePoint(_annotationPreview, imagePoint))
+                    {
+                        // The bounded stroke has been committed at this exact
+                        // endpoint. A new mouse-down is required to continue.
+                        CompleteAnnotationCreate();
+                        EndAnnotationDragState();
+                        CommitAnnotationHistoryChange();
+                        RefreshAnnotationUi();
+                        ShowAnnotationFeedback(SR.T("Annotation.StrokeLimitReached", "Stroke completed. Start another to continue."));
+                    }
+                }
+                else _annotationPreview.End = imagePoint;
+            }
             return true;
         }
 
@@ -634,10 +704,8 @@ namespace Kiritori
         {
             hitIndex = -1;
             hitHandle = AnnotationHandle.None;
-
-            Point imagePoint;
-            if (!TryClientToImagePoint(clientPoint, out imagePoint)) return false;
-            return TryHitAnnotation(imagePoint, out hitIndex, out hitHandle);
+            if (_annotationTool != AnnotationTool.Move) return false;
+            return TryHitAnnotation(clientPoint, out hitIndex, out hitHandle);
         }
 
         private void ApplyAnnotationHoverState(int hitIndex, AnnotationHandle hitHandle)
@@ -655,7 +723,17 @@ namespace Kiritori
         private void FinishAnnotationDrag(Point clientPoint)
         {
             UpdateAnnotationDrag(clientPoint);
-            CompleteFinishedAnnotationDrag();
+            if (!_annotationDragging) return; // Long stroke may have auto-completed.
+            if (_annotationInteraction == AnnotationInteraction.Create)
+                CompleteAnnotationCreate();
+            else if (TryGetSelectedShape(out var selected) && !IsAnnotationShapeUsable(selected))
+            {
+                // Invalid resizing is an aborted edit, not a hidden Delete.
+                // Restore the previously committed shape and keep redo intact.
+                CancelAnnotationDrag();
+                ShowOverlay(SR.T("Annotation.InvalidResizeRestored", "Resize cancelled: shape is too small."));
+                return;
+            }
             EndAnnotationDragState();
             CommitAnnotationHistoryChange();
             RefreshAnnotationUi();
@@ -675,17 +753,6 @@ namespace Kiritori
             RefreshAnnotationUi();
         }
 
-        private void CompleteFinishedAnnotationDrag()
-        {
-            if (_annotationInteraction == AnnotationInteraction.Create)
-            {
-                CompleteAnnotationCreate();
-                return;
-            }
-
-            RemoveInvalidSelectedAnnotation();
-        }
-
         private void EndAnnotationDragState()
         {
             _annotationDragging = false;
@@ -695,20 +762,13 @@ namespace Kiritori
             UpdateAnnotationCursor(AnnotationHandle.None);
         }
 
-        private void RemoveInvalidSelectedAnnotation()
-        {
-            if (_selectedAnnotationIndex < 0 || _selectedAnnotationIndex >= _annotations.Count) return;
-            if (IsAnnotationShapeUsable(_annotations[_selectedAnnotationIndex])) return;
-
-            _annotations.RemoveAt(_selectedAnnotationIndex);
-            _selectedAnnotationIndex = -1;
-        }
-
         private void MoveSelectedRectangle(Point imagePoint)
         {
             if (!TryGetSelectedRectangle(out var shape)) return;
 
             AnnotationShapeMutator.ApplyRectangleBounds(shape, GetMovedRectangleBounds(imagePoint));
+            if (IsStrokeKind(shape.Kind))
+                shape.StrokeOffset = AnnotationGeometry.OffsetPoint(_annotationEditOriginStrokeOffset, GetAnnotationDragOffset(imagePoint));
         }
 
         private void ResizeSelectedRectangle(Point imagePoint)
@@ -779,26 +839,46 @@ namespace Kiritori
             return shape.Kind == kind;
         }
 
-        private bool TryHitAnnotation(Point imagePoint, out int index, out AnnotationHandle handle)
+        private int AnnotationHandleVisualRadius => AnnotationDisplayGeometry.ScaleUiRadius(
+            AnnotationHandleVisualRadiusLogical, pictureBox1.DeviceDpi);
+
+        private int AnnotationHandleHitRadius => AnnotationDisplayGeometry.ScaleUiRadius(
+            AnnotationHandleHitRadiusLogical, pictureBox1.DeviceDpi);
+
+        private bool TryHitAnnotation(Point clientPoint, out int index, out AnnotationHandle handle)
         {
-            for (int i = _annotations.Count - 1; i >= 0; i--)
+            if (TryGetDisplayImageRect(out Rectangle displayRect, out Bitmap source))
             {
-                var shape = _annotations[i];
-                handle = HitTestAnnotationShape(shape, imagePoint);
-                if (handle == AnnotationHandle.None) continue;
-
-                index = i;
-                return true;
+                int hitRadius = AnnotationHandleHitRadius;
+                // The selected shape's handles are painted above every shape.
+                // Give those handles priority over an overlapping shape body.
+                if (_selectedAnnotationIndex >= 0 && _selectedAnnotationIndex < _annotations.Count)
+                {
+                    handle = AnnotationShapeHitTester.HitTest(_annotations[_selectedAnnotationIndex],
+                        clientPoint, displayRect, source.Size, hitRadius);
+                    if (handle != AnnotationHandle.None && handle != AnnotationHandle.Move)
+                    {
+                        index = _selectedAnnotationIndex;
+                        return true;
+                    }
+                }
+                // Margins are not image content; only a visible selected
+                // handle may receive a hit from outside the viewport.
+                if (displayRect.Contains(clientPoint))
+                {
+                    for (int i = _annotations.Count - 1; i >= 0; i--)
+                    {
+                        var shape = _annotations[i];
+                        handle = AnnotationShapeHitTester.HitTestUnselected(shape, clientPoint, displayRect, source.Size, hitRadius);
+                        if (handle == AnnotationHandle.None) continue;
+                        index = i;
+                        return true;
+                    }
+                }
             }
-
             index = -1;
             handle = AnnotationHandle.None;
             return false;
-        }
-
-        private AnnotationHandle HitTestAnnotationShape(AnnotationShape shape, Point imagePoint)
-        {
-            return AnnotationShapeHitTester.HitTest(shape, imagePoint, AnnotationArrowHandleRadius, AnnotationRectangleHandleRadius);
         }
 
         private void UpdateAnnotationCursor(AnnotationHandle handle)
@@ -807,14 +887,18 @@ namespace Kiritori
         }
         private void PictureBox1_PaintAnnotations(object sender, PaintEventArgs e)
         {
+            if (HasCompositedResizePreview) return;
             Rectangle displayRect;
             Bitmap source;
             if (!TryGetDisplayImageRect(out displayRect, out source)) return;
 
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             RenderAnnotationsToClient(e.Graphics, displayRect, source.Size, includePreview: true);
-            DrawHoverOverlay(e.Graphics, displayRect, source.Size);
-            DrawSelectionOverlay(e.Graphics, displayRect, source.Size);
+            if (_inlineTextEditor == null)
+            {
+                DrawHoverOverlay(e.Graphics, displayRect, source.Size);
+                DrawSelectionOverlay(e.Graphics, displayRect, source.Size);
+            }
         }
 
         private void RenderAnnotationsToImage(Graphics g, bool includePreview)
@@ -824,7 +908,18 @@ namespace Kiritori
 
         private void RenderAnnotationsToClient(Graphics g, Rectangle displayRect, Size sourceSize, bool includePreview)
         {
-            RenderAnnotationSequence(includePreview, shape => DrawAnnotationShape(g, shape, displayRect, sourceSize));
+            var state = g.Save();
+            try
+            {
+                // Export is clipped naturally by the source bitmap. Preview
+                // must not paint annotations into letterbox/resize margins.
+                g.SetClip(displayRect, CombineMode.Intersect);
+                RenderAnnotationSequence(includePreview, shape =>
+                {
+                    if (!ReferenceEquals(shape, _inlineTextTarget)) DrawAnnotationShape(g, shape, displayRect, sourceSize);
+                });
+            }
+            finally { g.Restore(state); }
         }
 
         private void RenderAnnotationSequence(bool includePreview, Action<AnnotationShape> renderShape)
@@ -865,7 +960,7 @@ namespace Kiritori
 
         private void DrawArrowHandle(Graphics g, Brush fill, Pen border, Point point)
         {
-            var rect = new Rectangle(point.X - 4, point.Y - 4, 8, 8);
+            var rect = AnnotationGeometry.GetHandleRect(point, AnnotationHandleVisualRadius);
             g.FillEllipse(fill, rect);
             g.DrawEllipse(border, rect);
         }
@@ -873,9 +968,35 @@ namespace Kiritori
         private void DrawAnnotationShape(Graphics g, AnnotationShape shape, Rectangle? displayRect, Size sourceSize)
         {
             if (shape == null) return;
+            if (displayRect.HasValue && shape.Kind != AnnotationShapeKind.Mosaic)
+            {
+                if (sourceSize.Width <= 0 || sourceSize.Height <= 0) return;
+                // One source-space renderer is used for both export and the
+                // vector preview, including pen widths and custom arrow caps.
+                // Non-uniform resize applies the exact viewport transform too.
+                var state = g.Save();
+                try
+                {
+                    var viewport = displayRect.Value;
+                    using (var transform = new Matrix(
+                        viewport.Width / (float)sourceSize.Width, 0, 0,
+                        viewport.Height / (float)sourceSize.Height, viewport.Left, viewport.Top))
+                        g.MultiplyTransform(transform, MatrixOrder.Prepend);
+                    DrawAnnotationShape(g, shape, null, Size.Empty);
+                }
+                finally { g.Restore(state); }
+                return;
+            }
+            // Mosaic owns its own viewport sampling/compositing path.
             if (DrawExtendedAnnotationShape(g, shape, displayRect, sourceSize)) return;
+            if (IsStrokeKind(shape.Kind))
+            {
+                DrawStrokeShape(g, shape);
+                return;
+            }
             AnnotationShapeRenderer.DrawShape(g, shape, displayRect, sourceSize, DrawRectangleAnnotationShape, DrawArrowAnnotationShape);
         }
+
         private AnnotationShape GetHoveredAnnotation()
         {
             if (_hoverAnnotationIndex < 0 || _hoverAnnotationIndex >= _annotations.Count) return null;
@@ -895,7 +1016,7 @@ namespace Kiritori
         }
         private void DrawSelectionShapeOverlay(Graphics g, Pen dashPen, Brush handleBrush, Pen handlePen, AnnotationShape shape, Rectangle displayRect, Size sourceSize)
         {
-            AnnotationShapeRenderer.DrawSelectionOverlay(g, dashPen, handleBrush, handlePen, shape, displayRect, sourceSize, GetShapeRect, GetShapeLine, DrawArrowHandle);
+            AnnotationShapeRenderer.DrawSelectionOverlay(g, dashPen, handleBrush, handlePen, shape, displayRect, sourceSize, GetShapeRect, GetShapeLine, DrawArrowHandle, AnnotationHandleVisualRadius);
         }
         private void DrawRectangleAnnotationShape(Graphics g, AnnotationShape shape, Rectangle? displayRect, Size sourceSize)
         {
@@ -903,7 +1024,7 @@ namespace Kiritori
         }
         private void DrawArrowAnnotationShape(Graphics g, AnnotationShape shape, Rectangle? displayRect, Size sourceSize)
         {
-            AnnotationShapeRenderer.DrawArrow(g, shape, displayRect, sourceSize, GetShapeLine, DrawTaperedArrow, CreateShapePen);
+            AnnotationShapeRenderer.DrawArrow(g, shape, displayRect, sourceSize, GetShapeLine, DrawFilledArrow, CreateShapePen);
         }
         private Rectangle GetShapeRect(AnnotationShape shape, Rectangle? displayRect, Size sourceSize)
         {
@@ -949,6 +1070,7 @@ namespace Kiritori
                         break;
                     case AnnotationArrowStyle.Line:
                     case AnnotationArrowStyle.Tapered:
+                    case AnnotationArrowStyle.Block:
                         break;
                 }
             }
@@ -959,14 +1081,17 @@ namespace Kiritori
         private AnnotationShape CreateAnnotationShape(AnnotationTool tool, Point start, Point end)
         {
             var kind = tool == AnnotationTool.Arrow ? AnnotationShapeKind.Arrow :
-                tool == AnnotationTool.Mosaic ? AnnotationShapeKind.Mosaic : AnnotationShapeKind.Rectangle;
+                tool == AnnotationTool.Mosaic ? AnnotationShapeKind.Mosaic :
+                tool == AnnotationTool.Ellipse ? AnnotationShapeKind.Ellipse :
+                tool == AnnotationTool.Pen ? AnnotationShapeKind.Pen :
+                tool == AnnotationTool.Highlighter ? AnnotationShapeKind.Highlighter : AnnotationShapeKind.Rectangle;
             return new AnnotationShape
             {
                 Kind = kind,
                 Start = start,
                 End = end,
                 StrokeColor = _annotationStrokeColor,
-                FillColor = kind == AnnotationShapeKind.Rectangle && _annotationRectangleStyle == AnnotationRectangleStyle.Outline ? Color.Transparent : _annotationFillColor,
+                FillColor = IsRectangleLike(kind) && _annotationRectangleStyle == AnnotationRectangleStyle.Outline ? Color.Transparent : _annotationFillColor,
                 ArrowStyle = _annotationArrowStyle,
                 RectangleStyle = _annotationRectangleStyle,
                 StrokeWidth = _annotationStrokeWidth,
@@ -974,64 +1099,184 @@ namespace Kiritori
                 FontFamily = _annotationFontFamily,
                 TextOutlineColor = _annotationTextOutlineColor,
                 TextBackground = _annotationTextBackground,
+                StrokePoints = IsStrokeKind(kind) ? new List<Point> { start } : null,
                 MosaicBlockSize = _annotationMosaicBlockSize
             };
         }
 
-        private void DrawTaperedArrow(Graphics g, AnnotationShape shape, Point start, Point end)
+        private const int MaxStrokePoints = 4096;
+        private const int MaxHighlighterPoints = 1024;
+        private static bool IsStrokeKind(AnnotationShapeKind kind)
+            => kind == AnnotationShapeKind.Pen || kind == AnnotationShapeKind.Highlighter;
+
+        private static bool IsRectangleLike(AnnotationShapeKind kind)
+            => kind == AnnotationShapeKind.Rectangle || kind == AnnotationShapeKind.Ellipse;
+
+        // Returns false when the current gesture should finish. At the hard
+        // cap the accepted endpoint is still drawn; later movement is ignored
+        // until a new down event. Never silently discard geometric extrema.
+        private static bool AppendStrokePoint(AnnotationShape shape, Point point)
         {
-            var dx = end.X - start.X;
-            var dy = end.Y - start.Y;
-            var length = Math.Sqrt(dx * dx + dy * dy);
-            if (length < 1d) return;
-
-            var ux = dx / length;
-            var uy = dy / length;
-            var nx = -uy;
-            var ny = ux;
-
-            PointF P(double along, double side)
+            var points = shape.StrokePoints as List<Point>;
+            int limit = shape.Kind == AnnotationShapeKind.Highlighter ? MaxHighlighterPoints : MaxStrokePoints;
+            if (points == null || points.Count >= limit) return false;
+            if (points[points.Count - 1] == point) return true;
+            if (points.Count >= 2 && IsCollinearContinuation(points[points.Count - 2], points[points.Count - 1], point))
+                points.RemoveAt(points.Count - 1);
+            if (points.Count >= limit - 1)
             {
-                return new PointF(
-                    (float)(start.X + ux * along + nx * side),
-                    (float)(start.Y + uy * along + ny * side));
+                // Simplify only fresh, untouched samples. Thin lines keep
+                // subpixel geometry. A thick translucent marker can safely
+                // suppress 1–2 source pixels of jitter along a smooth trace.
+                int frozen = Math.Min(shape.StrokeSimplifiedPrefix, points.Count - 1);
+                if (shape.Kind == AnnotationShapeKind.Highlighter && shape.StrokeWidth >= 8)
+                    SimplifyHighlighterTail(points, frozen, Math.Min(2d, shape.StrokeWidth / 8d));
+                else
+                {
+                    int write = Math.Min(Math.Max(1, frozen + 1), points.Count);
+                    int read = write;
+                    while (read < points.Count)
+                    {
+                        if (read + 1 < points.Count &&
+                            CanSimplifyStrokePoint(points[write - 1], points[read], points[read + 1]))
+                        {
+                            read++;
+                            points[write++] = points[read++];
+                        }
+                        else points[write++] = points[read++];
+                    }
+                    if (write < points.Count) points.RemoveRange(write, points.Count - write);
+                }
+                // A prior simplified segment is never simplified again.
+                shape.StrokeSimplifiedPrefix = points.Count - 1;
+                shape.Start = shape.End = points[0];
+                foreach (var retained in points)
+                {
+                    shape.Start = new Point(Math.Min(shape.Start.X, retained.X), Math.Min(shape.Start.Y, retained.Y));
+                    shape.End = new Point(Math.Max(shape.End.X, retained.X), Math.Max(shape.End.Y, retained.Y));
+                }
             }
+            points.Add(point);
+            shape.Start = new Point(Math.Min(shape.Start.X, point.X), Math.Min(shape.Start.Y, point.Y));
+            shape.End = new Point(Math.Max(shape.End.X, point.X), Math.Max(shape.End.Y, point.Y));
+            return points.Count < limit;
+        }
 
-            // -----------------------------
-            // パラメータ
-            // -----------------------------
-            var headLength = Math.Max(length * 0.22d, shape.StrokeWidth * 9.0d);
-            headLength = Math.Min(headLength, length * 0.36d);
-
-            var headStart = length - headLength;
-
-            // 胴体前端の半幅
-            var bodyHalfWidthFront = Math.Max(length * 0.026d, shape.StrokeWidth * 2.2d);
-            bodyHalfWidthFront = Math.Min(bodyHalfWidthFront, headLength * 0.22d);
-
-            // 返しの深さ（大きくしすぎない）
-            var notchDepth = Math.Max(length * 0.028d, shape.StrokeWidth * 1.8d);
-            notchDepth = Math.Min(notchDepth, headLength * 0.16d);
-
-            // 返しの張り出し
-            var barbOuter = Math.Max(length * 0.095d, shape.StrokeWidth * 5.0d);
-            barbOuter = Math.Min(barbOuter, headLength * 0.42d);
-
-            var barbAlong = headStart - notchDepth;
-
-            // -----------------------------
-            // 単純な外周だけで構成する
-            // 6点ポリゴン
-            // -----------------------------
-            var points = new[]
+        // Bounded Ramer-Douglas-Peucker over just the unsimplified suffix.
+        // Every accepted segment is within tolerance of all its source
+        // samples; a frozen prefix prevents accumulating approximation error.
+        // Iterative traversal avoids recursive stack growth on a zigzag.
+        private static void SimplifyHighlighterTail(List<Point> points, int frozen, double tolerance)
+        {
+            int count = points.Count - frozen;
+            if (count < 3) return;
+            var retain = new bool[count];
+            retain[0] = retain[count - 1] = true;
+            var ranges = new Stack<(int First, int Last)>(count);
+            double threshold = tolerance * tolerance;
+            // Keep meaningful local turns as mandatory anchors even if a
+            // later global segment is nearly parallel to a repeated zigzag.
+            // This both preserves extrema and avoids quadratic splitting of
+            // the adversarial alternating path.
+            int anchor = 0;
+            for (int i = 1; i < count - 1; i++)
             {
-                P(0, 0),                         // 尾
-                P(headStart, -bodyHalfWidthFront), // 胴体上
-                P(barbAlong, -barbOuter),        // 上側の返し
-                P(length, 0),                    // 先端
-                P(barbAlong, barbOuter),         // 下側の返し
-                P(headStart, bodyHalfWidthFront) // 胴体下
-            };
+                if (AnnotationGeometry.DistanceToSegmentSquared(points[frozen + i],
+                    points[frozen + i - 1], points[frozen + i + 1]) <= threshold) continue;
+                retain[i] = true;
+                if (i - anchor > 1) ranges.Push((anchor, i));
+                anchor = i;
+            }
+            if (count - 1 - anchor > 1) ranges.Push((anchor, count - 1));
+            while (ranges.Count > 0)
+            {
+                var range = ranges.Pop();
+                if (range.Last - range.First < 2) continue;
+                int split = -1;
+                double largest = threshold;
+                var start = points[frozen + range.First];
+                var end = points[frozen + range.Last];
+                for (int i = range.First + 1; i < range.Last; i++)
+                {
+                    double distance = AnnotationGeometry.DistanceToSegmentSquared(points[frozen + i], start, end);
+                    if (distance > largest) { largest = distance; split = i; }
+                }
+                if (split < 0) continue;
+                retain[split] = true;
+                ranges.Push((range.First, split));
+                ranges.Push((split, range.Last));
+            }
+            int write = frozen + 1;
+            for (int i = 1; i < count; i++)
+                if (retain[i]) points[write++] = points[frozen + i];
+            if (write < points.Count) points.RemoveRange(write, points.Count - write);
+        }
+
+        private static bool CanSimplifyStrokePoint(Point a, Point b, Point c)
+        {
+            double dx1 = (double)b.X - a.X, dy1 = (double)b.Y - a.Y;
+            double dx2 = (double)c.X - b.X, dy2 = (double)c.Y - b.Y;
+            if (dx1 * dx2 + dy1 * dy2 <= 0) return false; // Never remove a turn/reversal.
+            return AnnotationGeometry.DistanceToSegmentSquared(b, a, c) <= 0.25;
+        }
+
+        private static bool IsCollinearContinuation(Point a, Point b, Point c)
+        {
+            long dx1 = (long)b.X - a.X, dy1 = (long)b.Y - a.Y;
+            long dx2 = (long)c.X - b.X, dy2 = (long)c.Y - b.Y;
+            return dx1 * dy2 == dy1 * dx2 && dx1 * dx2 + dy1 * dy2 > 0;
+        }
+
+        private static void DrawStrokeShape(Graphics g, AnnotationShape shape)
+        {
+            if (shape.StrokePoints == null || shape.StrokePoints.Count == 0) return;
+            var points = shape.StrokePoints;
+            float width = Math.Max(2, shape.StrokeWidth);
+            var reduced = new List<Point>(points.Count);
+            foreach (var point in points)
+            {
+                if (reduced.Count > 0 && reduced[reduced.Count-1] == point) continue;
+                if (reduced.Count >= 2)
+                {
+                    var a = reduced[reduced.Count - 2];
+                    var b = reduced[reduced.Count - 1];
+                    if (IsCollinearContinuation(a, b, point))
+                        reduced.RemoveAt(reduced.Count-1);
+                }
+                reduced.Add(point);
+            }
+            var color = shape.Kind == AnnotationShapeKind.Highlighter
+                ? Color.FromArgb(95, shape.StrokeColor) : shape.StrokeColor;
+            using (var brush = new SolidBrush(color))
+            using (var pen = new Pen(color, width) { StartCap=LineCap.Round, EndCap=LineCap.Round, LineJoin=LineJoin.Round })
+            {
+                if(reduced.Count == 1)
+                {
+                    var p=AnnotationGeometry.OffsetPoint(reduced[0],shape.StrokeOffset);
+                    g.FillEllipse(brush,p.X-width/2,p.Y-width/2,width,width);
+                    return;
+                }
+                var line = new Point[reduced.Count];
+                for(int i=0;i<line.Length;i++) line[i]=AnnotationGeometry.OffsetPoint(reduced[i],shape.StrokeOffset);
+                if (shape.Kind == AnnotationShapeKind.Pen)
+                {
+                    g.DrawLines(pen,line);
+                    return;
+                }
+                using (var path = new GraphicsPath(FillMode.Winding))
+                {
+                    path.AddLines(line);
+                    path.Widen(pen);
+                    path.FillMode=FillMode.Winding;
+                    g.FillPath(brush,path);
+                }
+            }
+        }
+
+        private void DrawFilledArrow(Graphics g, AnnotationShape shape, Point start, Point end)
+        {
+            var points = AnnotationGeometry.GetFilledArrowPoints(shape, start, end);
+            if (points.Length < 3) return;
 
             var oldSmoothing = g.SmoothingMode;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
@@ -1053,7 +1298,8 @@ namespace Kiritori
         private bool IsAnnotationShapeUsable(AnnotationShape shape)
         {
             if (shape == null) return false;
-            if (shape.Kind != AnnotationShapeKind.Arrow && shape.Kind != AnnotationShapeKind.Rectangle)
+            if (IsStrokeKind(shape.Kind)) return shape.StrokePoints != null && shape.StrokePoints.Count > 0;
+            if (shape.Kind != AnnotationShapeKind.Arrow && !IsRectangleLike(shape.Kind))
                 return IsExtendedAnnotationShapeUsable(shape);
             if (shape.Kind == AnnotationShapeKind.Arrow)
                 return DistanceSquared(shape.Start, shape.End) >= 144;

@@ -1,53 +1,84 @@
-﻿using System;
+using System;
 using System.Windows.Forms;
 using Kiritori.Helpers;
 
 namespace Kiritori
 {
+    // Preserve the existing native textbox and the Preferences binding contract.
+    // The displayed value changes only after explicit confirmation in the dialog.
     internal class HotkeyPicker : TextBox
     {
         public HotkeySpec Value { get; private set; }
         public event EventHandler HotkeyPicked;
+        internal Func<HotkeySpec, string> ValidateCandidate { get; set; }
+        private bool _dialogOpen;
 
         public HotkeyPicker()
         {
-            this.ReadOnly = true;
-            this.ShortcutsEnabled = false; // Ctrl+C 等のショートカットを無効に
-            this.TabStop = true;
-            this.Dock = DockStyle.Fill;
+            ReadOnly = true;
+            ShortcutsEnabled = false;
+            TabStop = true;
+            Dock = DockStyle.Fill;
+            Cursor = Cursors.Hand;
+            AccessibleRole = AccessibleRole.PushButton;
         }
 
         public void SetFromText(string text, HotkeySpec fallback)
         {
             Value = HotkeyUtil.ParseOrDefault(text, fallback);
-            this.Text = HotkeyUtil.ToText(Value);
+            Text = HotkeyUtil.ToText(Value);
         }
 
-        protected override bool IsInputKey(Keys keyData) => true; // Tab/矢印も制御に渡す
-
-        protected override void OnKeyDown(KeyEventArgs e)
+        // The existing field remains focusable via Tab; Enter or Space opens
+        // editing, rather than treating navigation itself as a changed binding.
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            base.OnKeyDown(e);
-            e.SuppressKeyPress = true;
-
-            var m = ModMask.None;
-            if (e.Control) m |= ModMask.Ctrl;
-            if (e.Shift)   m |= ModMask.Shift;
-            if (e.Alt)     m |= ModMask.Alt;
-
-            var key = e.KeyCode;
-            if (key == Keys.ControlKey || key == Keys.ShiftKey || key == Keys.Menu) return;
-            if (!HotkeyUtil.IsValidKeyboardKey(key)) return;
-
-            Value = new HotkeySpec { Mods = m, Key = key };
-            this.Text = HotkeyUtil.ToText(Value);
-            var h = HotkeyPicked; if (h != null) h(this, EventArgs.Empty);
+            if (keyData == Keys.Enter || keyData == Keys.Space)
+            {
+                if ((msg.LParam.ToInt64() & (1L << 30)) == 0) OpenPicker();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
-        protected override void OnLostFocus(EventArgs e)
+        protected override void OnMouseClick(MouseEventArgs e)
         {
-            base.OnLostFocus(e);
-            var h = HotkeyPicked; if (h != null) h(this, EventArgs.Empty);
+            base.OnMouseClick(e);
+            if (e.Button == MouseButtons.Left) OpenPicker();
+        }
+
+        internal void OpenPicker()
+        {
+            if (_dialogOpen || !Enabled || IsDisposed || Value == null) return;
+            _dialogOpen = true;
+            try
+            {
+                if (ShowPicker(FindForm(), Text, ValidateCandidate, out var selected) &&
+                    !string.Equals(Text, selected, StringComparison.OrdinalIgnoreCase) &&
+                    HotkeyUtil.TryParse(selected, out var value))
+                {
+                    Value = value;
+                    Text = selected;
+                    HotkeyPicked?.Invoke(this, EventArgs.Empty);
+                }
+            }
+            finally
+            {
+                _dialogOpen = false;
+            }
+        }
+
+        internal static bool ShowPicker(IWin32Window owner, string current,
+            Func<HotkeySpec, string> validate, out string selected)
+        {
+            using (var dialog = new HotkeyCaptureDialog(current, validate))
+            {
+                selected = current;
+                var result = owner == null ? dialog.ShowDialog() : dialog.ShowDialog(owner);
+                if (result != DialogResult.OK) return false;
+                selected = dialog.SelectedText;
+                return true;
+            }
         }
     }
 }

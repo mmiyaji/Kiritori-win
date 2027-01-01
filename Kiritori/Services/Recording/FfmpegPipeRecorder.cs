@@ -16,6 +16,7 @@ namespace Kiritori.Services.Recording
     internal sealed class FfmpegPipeOptions
     {
         public string OutputPath;    // 例: @"C:\temp\out.mp4"
+        public bool AllowAlternateOutputPath; // only automatic filenames may be changed to avoid a collision
         public int Width;
         public int Height;
         public int Fps = 30;
@@ -26,12 +27,22 @@ namespace Kiritori.Services.Recording
     internal sealed class FfmpegPipeRecorder : IDisposable
     {
         public FfmpegPipeOptions Options { get; }
+        public string PublishedOutputPath { get; private set; }
+        public string RecoveryOutputPath { get; private set; }
         private Process _proc;
         private Stream _stdin;
         private byte[] _lineBuf; // 1ラインぶん (Width * 4)
-        private bool _started;
+        private volatile bool _started;
         private readonly object _sync = new object();
-        private CancellationTokenSource _cts;
+        private Task _stderrTask;
+        private Task _stopTask;
+        private string _temporaryOutput;
+        private string _finalOutput;
+        private volatile bool _unexpectedExit;
+        private volatile bool _inputEofIssued;
+        private Exception _writerFailure;
+        private int _faultRaised;
+        public event Action<FfmpegPipeRecorder> Faulted;
         private volatile bool _disposed;
         private volatile int _state; // 0=Stopped,1=Starting,2=Running,3=Stopping
         private EventHandler _onExited; // 解除のため保持
@@ -41,9 +52,19 @@ namespace Kiritori.Services.Recording
         private Thread _worker;          // 既存実装があればそのまま
         private Bitmap _latest;          // 既存実装があればそのまま
         private readonly object _frameLock = new object();
+        // The CFR timeline begins at the first accepted frame, not process startup.
+        // Keep that seed even if a faster producer updates the replaceable latest slot.
+        private Bitmap _seed;
+        private long _seedTimestamp = -1;
+        private long _latestTimestamp = -1;
+        private Bitmap _pending; // oldest pending slot, guarded against continuous producer replacement
+        private long _pendingTimestamp = -1;
+        private long _stopTarget = -1; // under _frameLock, immutable once stop starts
+        private long _writeStarted = -1;
+        private System.Threading.Timer _writeWatchdog;
+        private const int MaxLagSeconds = 2;
         private readonly System.Text.StringBuilder _stderrBuf = new System.Text.StringBuilder(8192);
         private const int _stderrMax = 32768;
-        // private volatile int _exitCode = int.MinValue;
         public int GracefulExitTimeoutMs = 15000;
 
         // 進捗ログ用
@@ -64,238 +85,312 @@ namespace Kiritori.Services.Recording
         // -----------------------------------------
         public void Start(string ffmpegPath = null, string arguments = null)
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(FfmpegPipeRecorder));
-
             lock (_sync)
             {
-                if (_state == 2 || _state == 1) return; // すでに実行/起動中
+                if (_disposed) throw new ObjectDisposedException(nameof(FfmpegPipeRecorder));
+                if (_state == 2 || _state == 1) return;
+                if (_state == 3 || _stopTask != null) throw new InvalidOperationException("Recorder has already stopped.");
                 _state = 1;
-
-                _cts?.Dispose();
-                _cts = new CancellationTokenSource();
-
-                // ffmpeg パス／引数の既定化
-                var exe = ResolveFfmpegPath(
-                    string.IsNullOrWhiteSpace(ffmpegPath) ? Options.FfmpegPath : ffmpegPath);
-                var args = string.IsNullOrWhiteSpace(arguments) ? BuildArgs(Options) : arguments;
-
-                // 事前バリデーション（PATH 依存を避ける）
-                if (!Path.IsPathRooted(exe) || !File.Exists(exe))
-                {
-                    Log.Debug($"ffmpeg not found: '{exe}'", "REC");
-                    _state = 0;
-                    throw new FileNotFoundException("ffmpeg.exe not found.", exe);
-                }
-
-                // 出力先フォルダの存在を保証（MSIX なら ApplicationData.TemporaryFolder を使っておくのが安全）
-                try { Directory.CreateDirectory(Path.GetDirectoryName(Options.OutputPath)); } catch { /* ignore */ }
-
-                var psi = new ProcessStartInfo
-                {
-                    FileName = exe,
-                    Arguments = args,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardInput = true,
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = false,
-                    WorkingDirectory = Path.GetDirectoryName(exe) // ★ 重要
-                };
-                // 依存DLL探索のため PATH に ffmpeg のフォルダを先頭追加（念のため）
-                psi.EnvironmentVariables["PATH"] = Path.GetDirectoryName(exe) + ";" + psi.EnvironmentVariables["PATH"];
-
-                var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-                _onExited = new EventHandler(OnProcessExited);
-
+                Process proc = null;
                 try
                 {
-                    if (!proc.Start())
-                    {
-                        _state = 0;
-                        throw new InvalidOperationException("Failed to start ffmpeg.");
-                    }
+                    var exe = ResolveFfmpegPath(string.IsNullOrWhiteSpace(ffmpegPath) ? Options.FfmpegPath : ffmpegPath);
+                    if (string.IsNullOrWhiteSpace(exe) || !Path.IsPathRooted(exe) || !File.Exists(exe))
+                        throw new FileNotFoundException("ffmpeg.exe not found.", exe);
 
-                    // 起動成功 → フィールドへ確定代入
+                    _finalOutput = Path.GetFullPath(Options.OutputPath);
+                    var dir = Path.GetDirectoryName(_finalOutput);
+                    Directory.CreateDirectory(dir);
+                    // Never expose an incomplete stream under the final name or overwrite an existing recording.
+                    _temporaryOutput = Path.Combine(dir, ".kiritori-recording-" + Guid.NewGuid().ToString("N") + Path.GetExtension(_finalOutput));
+                    var args = string.IsNullOrWhiteSpace(arguments) ? BuildArgs(Options, _temporaryOutput) : arguments;
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = exe,
+                        Arguments = args,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardInput = true,
+                        RedirectStandardError = true,
+                        RedirectStandardOutput = false,
+                        WorkingDirectory = Path.GetDirectoryName(exe)
+                    };
+                    psi.EnvironmentVariables["PATH"] = Path.GetDirectoryName(exe) + ";" + psi.EnvironmentVariables["PATH"];
+                    proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                    _onExited = OnProcessExited;
+                    proc.Exited += _onExited;
+                    if (!proc.Start()) throw new InvalidOperationException("Failed to start ffmpeg.");
                     _proc = proc;
                     _stdin = proc.StandardInput.BaseStream;
-                    proc.Exited += _onExited;
-
-                    // stderr 読み取り開始（ログ用途）
-                    Task.Run(() => DrainStderr(proc, _cts.Token));
-
-                    // 進捗カウンタ初期化
+                    _stderrTask = Task.Run(() => DrainStderr(proc));
                     _writtenFrames = 0;
+                    _seedTimestamp = -1;
+                    _latestTimestamp = -1;
+                    _pendingTimestamp = -1;
+                    _stopTarget = -1;
+                    Interlocked.Exchange(ref _writeStarted, -1);
                     _sinceStart.Restart();
-
-                    // CFR ワーカー開始（必要な場合）
-                    if (_worker == null || !_worker.IsAlive)
-                    {
-                        _run = true;
-                        _worker = new Thread(WorkerLoop) { IsBackground = true, Name = "FfmpegPipeRecorder.Worker" };
-                        _worker.Start();
-                    }
-
+                    _unexpectedExit = false;
+                    _inputEofIssued = false;
                     _started = true;
-                    _state = 2; // Running
+                    _run = true;
+                    _state = 2;
+                    _worker = new Thread(WorkerLoop) { IsBackground = true, Name = "FfmpegPipeRecorder.Worker" };
+                    _worker.Start();
+                    _writeWatchdog = new System.Threading.Timer(CheckWriteWatchdog, null, 250, 250);
                     Log.Debug($"REC Start: {exe} {args}", "REC");
                 }
-                catch (Exception ex)
+                catch
                 {
-                    Log.Debug($"proc.Start Exception: {ex.Message} exe='{exe}'", "REC");
-
-                    try { proc.Exited -= _onExited; } catch { /* ignore */ }
+                    _run = false;
+                    _started = false;
+                    _writeWatchdog?.Dispose(); _writeWatchdog = null;
+                    if (proc != null && _onExited != null) proc.Exited -= _onExited;
                     SafeKillAndDispose(proc);
                     _onExited = null;
                     _stdin = null;
                     _proc = null;
                     _state = 0;
+                    DeleteTemporaryOutput();
                     throw;
                 }
             }
         }
+
         private static string ResolveFfmpegPath(string hint)
         {
-            if (!string.IsNullOrWhiteSpace(hint) && File.Exists(hint))
+            // Production callers pass the path validated by FfmpegLocator; probes may supply a verified executable.
+            if (!string.IsNullOrWhiteSpace(hint) && Path.IsPathRooted(hint) && File.Exists(hint))
                 return Path.GetFullPath(hint);
-
             return FfmpegLocator.Resolve(autoInstall: false);
         }
 
         // -----------------------------------------
         // Stop: 正常停止（CFRワーカー停止 → EOF → 待機）
         // -----------------------------------------
-        public async Task StopAsync(int waitExitMs = 2000)
+        public Task StopAsync(int waitExitMs = 2000)
         {
-            // すでに停止中ならスキップ
             lock (_sync)
             {
-                if (_state == 0 || _state == 3) return;
-                _state = 3; // Stopping
-            }
-
-            // 1) ワーカー停止
-            _run = false;
-            try { _worker?.Join(2000); } catch { /* ignore */ }
-            _worker = null;
-
-            CancellationTokenSource cts = null;
-            Process proc = null;
-            Stream stdin = null;
-
-            // 2) 参照スナップショット＆Exited解除（遅延発火対策）
-            lock (_sync)
-            {
-                cts = _cts; _cts = null;
-                proc = _proc;
-                stdin = _stdin;
-
-                if (proc != null && _onExited != null)
+                // Concurrent stop/dispose callers observe the same outcome.
+                if (_stopTask != null) return _stopTask;
+                if (_state == 0) return Task.CompletedTask;
+                lock (_frameLock)
                 {
-                    try { proc.Exited -= _onExited; } catch { /* ignore */ }
+                    _state = 3;
+                    _started = false;
+                    _stopTarget = _seedTimestamp < 0 ? 0 : TargetFrameCount(
+                        Stopwatch.GetTimestamp() - _seedTimestamp, Options.Fps, Stopwatch.Frequency);
+                    _run = false;
+                    Monitor.PulseAll(_frameLock);
                 }
-                _onExited = null;
+                return _stopTask = Task.Run(() => StopCore(Math.Max(1, waitExitMs)));
             }
+        }
 
-            // 3) EOF を伝える
-            try { stdin?.Flush(); } catch { /* ignore */ }
-            try { stdin?.Dispose(); } catch { /* ignore */ }
-
-            // 4) バックグラウンド処理へキャンセル
-            try { cts?.Cancel(); } catch { /* ignore */ }
-            cts?.Dispose();
-
-            // 5) ffmpeg の終了待ち（タイムアウトなら Kill）
-            if (proc != null)
+        private void StopCore(int waitExitMs)
+        {
+            var proc = _proc;
+            var stdin = _stdin;
+            Task inputClose = null;
+            bool success = false;
+            bool completeMedia = false;
+            try
             {
-                try
+                if (proc == null) throw new IOException("FFmpeg process did not start.");
+                // The writer watchdog rejects any stalled individual write. A progressing
+                // worker may need more than its running two-second lag allowance to
+                // drain a frozen backlog, so give finalization a separate bound.
+                var worker = _worker;
+                if (worker != null)
                 {
-                    if (!proc.HasExited)
+                    var drain = Stopwatch.StartNew();
+                    while (!worker.Join(50))
                     {
-                        var t = Task.Run(() => proc.WaitForExit(waitExitMs));
-                        var ok = await t.ConfigureAwait(false);
-                        if (!ok && !proc.HasExited)
-                        {
-                            try { proc.Kill(); } catch { /* ignore */ }
-                            try { proc.WaitForExit(); } catch { /* ignore */ }
-                        }
+                        // A timed-out write or premature exit is terminal;
+                        // do not spend the remaining healthy-drain allowance
+                        // waiting on an already failed native pipe.
+                        if (_writerFailure == null && !_unexpectedExit && drain.ElapsedMilliseconds < 5000)
+                            continue;
+                        try { proc.Kill(); } catch { }
+                        worker.Join(500);
+                        throw new IOException("FFmpeg stopped consuming video frames.", _writerFailure);
                     }
                 }
-                finally
+                // The stop target is frozen before joining. No partial timeline
+                // is a successful recording, even if FFmpeg can finalize it.
+                if (_writerFailure != null) throw new IOException("Could not complete the recording timeline.", _writerFailure);
+                if (_stopTarget <= 0 || _writtenFrames != _stopTarget)
+                    throw new IOException($"Incomplete recording timeline ({_writtenFrames}/{_stopTarget} frames).");
+                // The buffered pipe's close can block while flushing. Bound EOF and child exit
+                // under the same deadline, killing a non-reading child to release the pipe.
+                var deadline = Stopwatch.StartNew();
+                inputClose = Task.Factory.StartNew(() =>
                 {
-                    SafeKillAndDispose(proc);
+                    try
+                    {
+                        if (proc.HasExited) throw new IOException("FFmpeg exited before the recording was finalized.");
+                        _inputEofIssued = true;
+                        if (proc.HasExited) throw new IOException("FFmpeg exited before the recording was finalized.");
+                    }
+                    finally { stdin?.Dispose(); }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                if (!inputClose.Wait(waitExitMs))
+                {
+                    try { proc.Kill(); } catch { }
+                    throw new IOException("FFmpeg did not finish consuming the input pipe in time.");
                 }
-            }
+                var remaining = Math.Max(1, waitExitMs - (int)Math.Min(int.MaxValue, deadline.ElapsedMilliseconds));
+                if (!proc.WaitForExit(remaining))
+                {
+                    try { proc.Kill(); } catch { }
+                    proc.WaitForExit(1000);
+                    throw new IOException("FFmpeg did not finish the recording in time.");
+                }
+                if (_stderrTask != null && !_stderrTask.Wait(1000))
+                    throw new IOException("FFmpeg output did not finish.");
+                if (_writerFailure != null) throw new IOException("Could not write a complete video frame.", _writerFailure);
+                if (_unexpectedExit || proc.ExitCode != 0 || _writtenFrames == 0 ||
+                    !File.Exists(_temporaryOutput) || new FileInfo(_temporaryOutput).Length == 0)
+                    throw new IOException("FFmpeg did not complete the recording (exit " + proc.ExitCode + ").");
 
-            // 6) 状態クリア
-            lock (_sync)
+                // A competing recording or pre-existing file must never be clobbered.
+                completeMedia = true;
+                PublishedOutputPath = PublishCompletedOutput(_temporaryOutput, _finalOutput, Options.AllowAlternateOutputPath);
+                success = true;
+            }
+            catch (Exception ex)
             {
-                _stdin = null;
-                _proc = null;
-                _started = false;
-                if (_state != 0) _state = 0; // Stopped
+                string diagnostics;
+                lock (_stderrBuf) diagnostics = _stderrBuf.ToString();
+                Log.Error("REC failed: " + ex.Message + " " + diagnostics, "REC");
+                throw;
             }
-
-            Log.Debug($"REC Stopped: frames={_writtenFrames}, elapsed={_sinceStart.Elapsed.TotalSeconds:F1}s", "REC");
+            finally
+            {
+                _writeWatchdog?.Dispose(); _writeWatchdog = null;
+                if (proc != null && _onExited != null) proc.Exited -= _onExited;
+                SafeKillAndDispose(proc);
+                _worker?.Join(1000);
+                // Never close the same stream twice concurrently. A timed-out closer is
+                // observed after the child is killed; do not let cleanup hold shutdown forever.
+                if (inputClose == null && stdin != null)
+                    inputClose = Task.Factory.StartNew(() => stdin.Dispose(), CancellationToken.None,
+                        TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                if (inputClose != null)
+                {
+                    try { inputClose.Wait(1000); }
+                    catch (AggregateException ex) { Log.Warn("REC input cleanup: " + ex.GetBaseException().Message, "REC"); }
+                    if (!inputClose.IsCompleted)
+                        inputClose.ContinueWith(t => { var ignored = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                }
+                if (!success && completeMedia)
+                {
+                    // An encoder-successful asset must never be destroyed simply
+                    // because its final name could not be published.
+                    RecoveryOutputPath = RecoverCompletedOutput(_temporaryOutput, _finalOutput);
+                    Log.Warn("REC complete media recovered at: " + RecoveryOutputPath, "REC");
+                }
+                else if (!success) DeleteTemporaryOutput();
+                lock (_sync)
+                {
+                    _worker = null;
+                    _stdin = null;
+                    _proc = null;
+                    _onExited = null;
+                    Faulted = null;
+                    _state = 0;
+                }
+                Log.Debug($"REC Stopped: success={success}, frames={_writtenFrames}, elapsed={_sinceStart.Elapsed.TotalSeconds:F1}s", "REC");
+            }
         }
 
-        // -----------------------------------------
-        // Exited: 二重実行/NREを防止
-        // -----------------------------------------
         private void OnProcessExited(object sender, EventArgs e)
         {
-            // すでに停止処理中なら何もしない
-            if (_state == 0 || _state == 3) return;
-
+            // Do not discard the Process/exit code. StopCore owns cleanup and finalization.
             lock (_sync)
             {
-                if (_state == 0 || _state == 3) return;
-
-                var proc = sender as Process ?? _proc;
-
-                // まずイベント解除
-                if (proc != null && _onExited != null)
+                if (_state == 3)
                 {
-                    try { proc.Exited -= _onExited; } catch { /* ignore */ }
+                    if (!_inputEofIssued) _unexpectedExit = true;
+                    return;
                 }
-                _onExited = null;
-
-                // 入力/トークンをクリーンアップ
-                try { _stdin?.Dispose(); } catch { /* ignore */ }
-                _stdin = null;
-
-                try { _cts?.Cancel(); } catch { /* ignore */ }
-                _cts?.Dispose();
-                _cts = null;
-
-                SafeKillAndDispose(proc);
-                _proc = null;
-
+                if (_state != 2) return;
+                _unexpectedExit = true;
                 _run = false;
                 _started = false;
-                _state = 0;
             }
-
-            Log.Debug($"REC Exited: frames={_writtenFrames}, elapsed={_sinceStart.Elapsed.TotalSeconds:F1}s", "REC");
+            RaiseFault();
         }
 
-        // -----------------------------------------
-        // 補助: stderr 読み取り（任意）
-        // -----------------------------------------
-        private void DrainStderr(Process p, CancellationToken ct)
+        private void RecordWriterFault(Exception failure)
+        {
+            Interlocked.CompareExchange(ref _writerFailure, failure, null);
+            _run = false;
+            _started = false;
+            if (_state == 2) RaiseFault();
+        }
+
+        private void RaiseFault()
+        {
+            if (Interlocked.Exchange(ref _faultRaised, 1) != 0) return;
+            try { Faulted?.Invoke(this); }
+            catch (Exception ex) { Log.Warn("REC failure notification: " + ex.Message, "REC"); }
+        }
+
+        private void DrainStderr(Process p)
         {
             try
             {
                 var r = p.StandardError;
                 var buf = new char[1024];
-                while (!ct.IsCancellationRequested)
+                int n;
+                while ((n = r.Read(buf, 0, buf.Length)) > 0)
                 {
-                    var n = r.Read(buf, 0, buf.Length);
-                    if (n <= 0) break;
-                    // 必要ならログへ
-                    // Log.Debug(new string(buf, 0, n), "FFmpeg");
+                    lock (_stderrBuf)
+                    {
+                        _stderrBuf.Append(buf, 0, n);
+                        if (_stderrBuf.Length > _stderrMax) _stderrBuf.Remove(0, _stderrBuf.Length - _stderrMax);
+                    }
                 }
             }
-            catch { /* ignore */ }
+            catch { /* process may have been cancelled or terminated */ }
+        }
+
+        internal static string PublishCompletedOutput(string completed, string requested, bool allowAlternate)
+        {
+            string dir = Path.GetDirectoryName(requested);
+            string stem = Path.GetFileNameWithoutExtension(requested);
+            string extension = Path.GetExtension(requested);
+            for (int i = 1; i <= (allowAlternate ? 1000 : 1); i++)
+            {
+                string candidate = i == 1 ? requested : Path.Combine(dir, $"{stem}_{i}{extension}");
+                try { File.Move(completed, candidate); return candidate; }
+                catch (IOException) when (allowAlternate && File.Exists(candidate)) { }
+            }
+            throw new IOException("Could not reserve a recording filename.");
+        }
+
+        private static string RecoverCompletedOutput(string completed, string requested)
+        {
+            // A visible unique sibling is useful when explicit destination
+            // collision / publication failure prevented the original rename.
+            // If even this move fails, retain the original staging file.
+            try
+            {
+                if (!File.Exists(completed)) return null;
+                string candidate = Path.Combine(Path.GetDirectoryName(requested),
+                    Path.GetFileNameWithoutExtension(requested) + ".recovered-" + Guid.NewGuid().ToString("N") + Path.GetExtension(requested));
+                File.Move(completed, candidate);
+                return candidate;
+            }
+            catch { return File.Exists(completed) ? completed : null; }
+        }
+
+        private void DeleteTemporaryOutput()
+        {
+            try { if (_temporaryOutput != null && File.Exists(_temporaryOutput)) File.Delete(_temporaryOutput); }
+            catch (Exception ex) { Log.Warn("REC temporary output cleanup: " + ex.Message, "REC"); }
         }
 
         // -----------------------------------------
@@ -304,68 +399,152 @@ namespace Kiritori.Services.Recording
         private static void SafeKillAndDispose(Process p)
         {
             if (p == null) return;
-            try { if (!p.HasExited) p.Kill(); } catch { /* ignore */ }
+            try { if (!p.HasExited) { p.Kill(); p.WaitForExit(1000); } } catch { /* ignore */ }
             try { p.Dispose(); } catch { /* ignore */ }
+        }
+
+        // A frame covers one CFR slot. The first seed always has one slot;
+        // exact boundary times do not invent an additional trailing frame.
+        internal static long TargetFrameCount(long elapsedTicks, int fps, long frequency)
+        {
+            if (fps <= 0 || frequency <= 0) throw new ArgumentOutOfRangeException();
+            return Math.Max(1L, checked((long)Math.Ceiling((decimal)Math.Max(0, elapsedTicks) * fps / frequency)));
+        }
+
+        private static long SlotOffsetTicks(long slot, int fps, long frequency) =>
+            checked((long)Math.Floor((decimal)slot * frequency / fps));
+
+        private void CheckWriteWatchdog(object ignored)
+        {
+            // Only an active recorder's own child is eligible for cancellation.
+            Process child = null;
+            bool notifyRunning = false;
+            lock (_sync)
+            {
+                long began = Interlocked.Read(ref _writeStarted);
+                // Stop freezes the timeline but can still drain accepted CFR
+                // slots. Keep the per-write watchdog armed during that drain.
+                if ((_state != 2 && _state != 3) || began < 0 ||
+                    Stopwatch.GetTimestamp() - began < MaxLagSeconds * Stopwatch.Frequency) return;
+                // Claim this very write. A completed or newer write must not
+                // be killed on the basis of a stale timer observation.
+                if (Interlocked.CompareExchange(ref _writeStarted, -2L, began) != began) return;
+                notifyRunning = _state == 2;
+                Interlocked.CompareExchange(ref _writerFailure,
+                    new IOException("FFmpeg stopped consuming video frames."), null);
+                _run = false;
+                _started = false;
+                child = _proc;
+            }
+            try { if (child != null && !child.HasExited) child.Kill(); } catch { }
+            if (notifyRunning) RaiseFault();
         }
 
         private void WorkerLoop()
         {
-            var sw = Stopwatch.StartNew();
-            double periodMs = 1000.0 / Options.Fps;
-            long next = 0;
             Bitmap lastSent = null;
-
-            while (_run)
+            try
             {
-                var elapsed = sw.Elapsed.TotalMilliseconds;
-                var due = (next + 1) * periodMs;
-                int sleep = (int)Math.Max(0, due - elapsed);
-                if (sleep > 0) Thread.Sleep(sleep);
-                next++;
-
-                Bitmap toSend = null;
-                lock (_frameLock)
+                for (;;)
                 {
-                    if (_latest != null)
+                    lock (_frameLock)
                     {
-                        toSend = _latest;
-                        _latest = null;
-                    }
-                }
-                if (toSend == null) toSend = lastSent;
+                        if (_writerFailure != null || _unexpectedExit) break;
+                        bool stopping = _stopTarget >= 0;
+                        if (!_run && !stopping) break;
+                        if (_seedTimestamp < 0)
+                        {
+                            if (stopping) break;
+                            Monitor.Wait(_frameLock, 100);
+                            continue;
+                        }
+                        long elapsed = Math.Max(0, Stopwatch.GetTimestamp() - _seedTimestamp);
+                        long target = stopping ? _stopTarget : TargetFrameCount(elapsed, Options.Fps, Stopwatch.Frequency);
+                        if (target > int.MaxValue)
+                            throw new IOException("Recording exceeded the supported frame count.");
+                        long missing = target - _writtenFrames;
+                        if (missing <= 0)
+                        {
+                            if (stopping) break;
+                            long waitTicks = Math.Max(0, SlotOffsetTicks(_writtenFrames, Options.Fps, Stopwatch.Frequency) - elapsed);
+                            int waitMs = Math.Max(1, (int)Math.Min(100, Math.Ceiling(waitTicks * 1000.0 / Stopwatch.Frequency)));
+                            Monitor.Wait(_frameLock, waitMs);
+                            continue;
+                        }
+                        if (missing > Math.Max(4L, MaxLagSeconds * (long)Options.Fps))
+                            throw new IOException("FFmpeg cannot keep up with the selected recording FPS.");
 
-                if (toSend != null)
-                {
-                    // ワーカーから送る
-                    TryWriteFrame(toSend);
-                    if (!ReferenceEquals(lastSent, toSend))
-                    {
-                        lastSent?.Dispose();
-                        lastSent = toSend; // new frames are owned by the worker from here.
+                        long due = _seedTimestamp + SlotOffsetTicks(_writtenFrames, Options.Fps, Stopwatch.Frequency);
+                        if (lastSent == null)
+                        {
+                            lastSent = _seed;
+                            _seed = null;
+                        }
+                        else if (_latest != null && _latestTimestamp <= due)
+                        {
+                            var previous = lastSent;
+                            lastSent = _latest;
+                            _latest = null;
+                            _pending?.Dispose(); _pending = null;
+                            previous.Dispose();
+                        }
+                        else if (_pending != null && _pendingTimestamp <= due)
+                        {
+                            var previous = lastSent;
+                            lastSent = _pending;
+                            _pending = _latest;
+                            _pendingTimestamp = _latestTimestamp;
+                            _latest = null;
+                            previous.Dispose();
+                        }
                     }
+
+                    // Hold the last visible sample for missing slots. A newer
+                    // sample can only replace it at or after its own timestamp.
+                    if (lastSent == null)
+                        throw new IOException("Recording seed was not available.");
+                    Interlocked.Exchange(ref _writeStarted, Stopwatch.GetTimestamp());
+                    try
+                    {
+                        if (!TryWriteFrame(lastSent))
+                            throw new IOException("FFmpeg frame write failed.");
+                    }
+                    finally { Interlocked.Exchange(ref _writeStarted, -1); }
                 }
             }
-
-            lastSent?.Dispose();
-            lock (_frameLock) { _latest?.Dispose(); _latest = null; }
+            catch (Exception ex) { RecordWriterFault(ex); }
+            finally
+            {
+                lastSent?.Dispose();
+                lock (_frameLock)
+                {
+                    _seed?.Dispose(); _seed = null;
+                    _pending?.Dispose(); _pending = null;
+                    _latest?.Dispose(); _latest = null;
+                }
+            }
         }
 
-        private static string BuildArgs(FfmpegPipeOptions o)
+        private static string BuildArgs(FfmpegPipeOptions o, string outputPath)
         {
             // 受け：raw BGRA、サイズ＆フレームレート固定
-            var commonIn = $"-f rawvideo -pix_fmt bgra -s {o.Width}x{o.Height} -r {o.Fps} -i pipe:0 -an";
+            var commonIn = $"-nostdin -xerror -protocol_whitelist file,pipe -f rawvideo -pix_fmt bgra -s {o.Width}x{o.Height} -r {o.Fps} -i pipe:0 -an";
 
             if (o.Kind == OutputKind.Mp4)
             {
                 // 低レイテンシ寄り、再生互換性の高い yuv420p、FastStart
-                return $"{commonIn} -vsync cfr -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -movflags +faststart -y \"{o.OutputPath}\"";
+                // yuv420p requires even dimensions. Keep the raw input size identical to the captured bitmap.
+                string pad = (o.Width % 2 != 0 || o.Height % 2 != 0)
+                    ? " -vf pad=ceil(iw/2)*2:ceil(ih/2)*2"
+                    : "";
+                return $"{commonIn}{pad} -r {o.Fps} -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -movflags +faststart -y \"{outputPath}\"";
             }
             else // GIF
             {
                 // パレット生成＋適用。入力は固定FPS想定
                 // 注意: GIFは重いのでFPSは15程度を推奨（出力側でfpsフィルタ）
                 // 例: 入力r=30のまま受けて、出力で fps=15 に落とす
-                return $"{commonIn} -vf \"fps={Math.Min(15, o.Fps)},split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=new=1\" -y \"{o.OutputPath}\"";
+                return $"{commonIn} -vf \"fps={Math.Min(15, o.Fps)},split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=new=1\" -y \"{outputPath}\"";
             }
         }
 
@@ -388,24 +567,48 @@ namespace Kiritori.Services.Recording
                     clone.Dispose();
                     return;
                 }
-                var old = _latest;
-                _latest = clone;
-                old?.Dispose();
+                long timestamp = Stopwatch.GetTimestamp();
+                if (_seedTimestamp < 0)
+                {
+                    _seed = clone;
+                    _seedTimestamp = timestamp;
+                    Monitor.PulseAll(_frameLock);
+                }
+                else
+                {
+                    // Preserve one oldest pending slot and one newest sample.
+                    if (_pending == null ||
+                        TargetFrameCount(_pendingTimestamp - _seedTimestamp, Options.Fps, Stopwatch.Frequency) ==
+                        TargetFrameCount(timestamp - _seedTimestamp, Options.Fps, Stopwatch.Frequency))
+                    {
+                        _pending?.Dispose();
+                        _pending = clone;
+                        _pendingTimestamp = timestamp;
+                    }
+                    else
+                    {
+                        _latest?.Dispose();
+                        _latest = clone;
+                        _latestTimestamp = timestamp;
+                    }
+                }
             }
         }
 
         /// <summary>1フレーム書き込み（ワーカー未使用時に直接呼ぶ）。失敗時は false を返す。</summary>
-        public bool TryWriteFrame(Bitmap src)
+        private bool TryWriteFrame(Bitmap src)
         {
             // _started かつ _stdin が有効であること
             var stdin = _stdin; // ローカルスナップショットで競合回避
-            if (!_started || stdin == null) return false;
+            // Stop drains the already frozen timeline; producers are stopped but stdin stays valid.
+            if (stdin == null || _writerFailure != null || _unexpectedExit) return false;
 
-            if (_proc?.HasExited == true) return false;
+            try { if (_proc?.HasExited == true) return false; } catch (InvalidOperationException ex) { if (_run) RecordWriterFault(ex); return false; }
             if (src == null) return false;
             if (src.Width != Options.Width || src.Height != Options.Height) return false;
 
             BitmapData bd = null;
+            bool written = false;
             try
             {
                 bd = src.LockBits(new Rectangle(0, 0, src.Width, src.Height),
@@ -441,24 +644,25 @@ namespace Kiritori.Services.Recording
                 if ((_writtenFrames % 120) == 0)
                     Log.Debug($"wrote {_writtenFrames} frames, elapsed={_sinceStart.Elapsed.TotalSeconds:F1}s", "REC");
 
-                return true;
+                written = true;
             }
-            catch (Exception ex)
-            {
-                Log.Debug("TryWriteFrame EX: " + ex.Message, "REC");
-                return false;
-            }
+            catch (Exception ex) { RecordWriterFault(ex); }
             finally
             {
-                if (bd != null) src.UnlockBits(bd);
+                try { if (bd != null) src.UnlockBits(bd); }
+                catch (Exception ex) { RecordWriterFault(ex); written = false; }
             }
+            return written;
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            if (_state == 0) return;
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                if (_state == 0) return;
+            }
 
             try
             {

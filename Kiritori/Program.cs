@@ -59,7 +59,27 @@ namespace Kiritori
         [STAThread]
         static void Main(string[] args)
         {
-            HealUserConfig();
+            if (Services.Updates.PortableInstaller.HandleStartup(args)) return;
+            Mutex startupGate;
+            if (!Services.Updates.PortableInstaller.TryAcquireStartupGate(out startupGate)) return;
+            string recoveredConfigBackup;
+            try { recoveredConfigBackup = HealUserConfig(); }
+            catch (Exception ex)
+            {
+                // Do not start the UI, history pruning or an update-success
+                // acknowledgement with an unknown/partially recovered configuration.
+                Services.Updates.PortableInstaller.ReleaseStartupGate(startupGate);
+                Environment.ExitCode = 1;
+                var incomplete = ex as Services.Settings.UserConfigRecovery.RecoveryIncompleteException;
+                string message = incomplete != null
+                    ? SR.T("Startup.ConfigRecoveryRestart", "The damaged settings file was backed up. Please restart Kiritori. Original settings:") +
+                        Environment.NewLine + incomplete.BackupPath
+                    : SR.T("Startup.ConfigRecoveryFailed", "Kiritori could not safely load its settings. Startup was stopped.") +
+                        Environment.NewLine + ex.Message;
+                MessageBox.Show(message, "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            SettingsRecoveredThisLaunch = recoveredConfigBackup != null;
             var logopt = LoggerSettingsLoader.LoadFromSettings();
 #if DEBUG
             if (!logopt.WriteToDebug) logopt.WriteToDebug = true;
@@ -67,30 +87,21 @@ namespace Kiritori
             if (!logopt.WriteToFile) logopt.WriteToFile = true;
 #endif
             Log.Configure(logopt);
-            Application.ApplicationExit += (s, e) => Log.Shutdown();
+            if (recoveredConfigBackup != null)
+                Log.Warn("Recovered user configuration; original retained at: " + recoveredConfigBackup, "Startup");
             Kiritori.Services.Logging.LogViewSharedSink.EnsureRegistered();
             Log.Info($"Kiritori starting (v{Application.ProductVersion})", "Startup");
 
             try
             {
                 var culture = Properties.Settings.Default.UICulture;
-                Thread.CurrentThread.CurrentUICulture = new CultureInfo(culture);
+                Thread.CurrentThread.CurrentUICulture = SatelliteBootstrapper.EffectiveCulture(culture);
                 Log.Debug("Set UI Culture: " + culture, "Startup");
             }
             catch (Exception ex) { Log.Warn("Failed to set UI culture, falling back to default: " + ex.Message, "Startup"); }
 
-            // SatelliteBootstrapper.EnsureSatellitesExtracted();
-            Kiritori.Helpers.SatelliteBootstrapper.Init();
+            SatelliteBootstrapper.Init();
             EarlyExtensionsInit();
-
-            if (Helpers.PackagedHelper.IsPackaged())
-            {
-                InstallSatellitesFromAppFolder();
-            }
-            else
-            {
-                RegisterAssemblyResolvers();
-            }
 
             // ===== DPI Awareness を可能な限り高く設定 =====
             bool dpiSet = false;
@@ -135,16 +146,8 @@ namespace Kiritori
             // Kiritori.Services.Notifications.ToastBootstrapper.Initialize();
             try
             {
-                if (ExtensionsManager.IsInstalled("toast") && ExtensionsManager.IsEnabled("toast"))
-                {
-                    Log.Debug("Toast start initialize", "Startup");
-                    Kiritori.Services.Notifications.ToastBootstrapper.Initialize();
-                    Log.Debug("Toast initialized", "Startup");
-                }
-                else
-                {
-                    Log.Debug("Toast extension not installed or not enabled", "Startup");
-                }
+                // Toast support is bundled with the executable; legacy extension state is not authoritative.
+                Kiritori.Services.Notifications.ToastBootstrapper.Initialize();
             }
             catch (Exception ex)
             {
@@ -182,7 +185,11 @@ namespace Kiritori
             }
             var opt = ParseArgs(args);
             Log.Info($"Startup mode: {opt.Mode}, image count: {opt.ImagePaths.Length}", "Startup");
-            using (var mutex = new Mutex(true, SingleInstance.MutexName, out bool isNew))
+            Mutex mutex;
+            bool isNew;
+            try { mutex = new Mutex(true, SingleInstance.MutexName, out isNew); }
+            finally { Services.Updates.PortableInstaller.ReleaseStartupGate(startupGate); }
+            using (mutex)
             {
                 if (isNew)
                 {
@@ -192,6 +199,19 @@ namespace Kiritori
                     // 2) Main を作成
                     var main = new MainApplication(opt);
 
+                    EventHandler updateReady = null;
+                    updateReady = (sender, eventArgs) =>
+                    {
+                        Application.Idle -= updateReady;
+                        Services.Updates.PortableInstaller.ConfirmStartup();
+                        // Announce a recovery only after the update readiness
+                        // signal, so an informational dialog cannot time it out.
+                        if (recoveredConfigBackup != null)
+                            MessageBox.Show(SR.T("Startup.ConfigRecovered", "Kiritori recovered its settings. The original file is kept at:") +
+                                Environment.NewLine + recoveredConfigBackup, "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    };
+                    Application.Idle += updateReady;
+
                     // 3) Main ができたらハンドラを登録（キュー分も即消化）
                     SingleInstance.SetHandler(paths =>
                     {
@@ -200,7 +220,40 @@ namespace Kiritori
                     });
 
                     Application.ApplicationExit += (s, e) => SingleInstance.StopServer();
-                    Application.Run(main);
+                    try { Application.Run(main); }
+                    finally
+                    {
+                        // A closed preview may still be finalizing a file. Wait before releasing the process
+                        // and before a portable update can replace the executable.
+                        bool abandoned = false;
+                        while (!Views.LiveCapture.LivePreviewWindow.WaitForAllRecorderStopsOnExit(25000))
+                        {
+                            if (Views.LiveCapture.LivePreviewWindow.WaitForAllRecorderStopsOnExit(0)) break;
+                            // The message loop has ended, so each bounded wait
+                            // is followed by a decision on the main thread,
+                            // never a modal prompt from a recording worker.
+                            var choice = MessageBox.Show(
+                                SR.T("Shutdown.RecordingStillSaving", "Recordings are still being saved. Keep waiting? Choosing No exits without completing pending recordings."),
+                                "Kiritori", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                                MessageBoxDefaultButton.Button1);
+                            if (choice == DialogResult.Yes) continue;
+                            abandoned = true;
+                            Views.LiveCapture.LivePreviewWindow.CancelPendingGifFinalizations();
+                            Views.LiveCapture.LivePreviewWindow.WaitForAllRecorderStopsOnExit(2000);
+                            break;
+                        }
+                        if (Views.LiveCapture.LivePreviewWindow.ConsumeUnreportedRecordingFailures() && !abandoned)
+                            MessageBox.Show(SR.T("Shutdown.RecordingIncomplete",
+                                "A recording could not be saved. Check the recording folder and logs."),
+                                "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        var recoveredPaths = Views.LiveCapture.LivePreviewWindow.ConsumeUnreportedRecoveredMp4Paths();
+                        if (recoveredPaths.Length > 0)
+                            MessageBox.Show(SR.T("Shutdown.RecordingRecoveredPaths",
+                                "Completed recordings were saved to these recovery files:") + Environment.NewLine +
+                                string.Join(Environment.NewLine, recoveredPaths), "Kiritori",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        Log.Shutdown();
+                    }
                 }
                 else
                 {
@@ -212,90 +265,8 @@ namespace Kiritori
                     return;
                 }
             }
+            Services.Updates.PortableInstaller.FinishShutdown();
         }
-        private static void RegisterAssemblyResolvers()
-        {
-            AppDomain.CurrentDomain.AssemblyResolve += (s, e) =>
-            {
-                try
-                {
-                    var an = new System.Reflection.AssemblyName(e.Name);
-
-                    // 1) 衛星アセンブリ（i18n）：Kiritori.resources.dll を i18n\<cul>\ 下から解決
-                    if (an.Name != null && an.Name.EndsWith(".resources", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var culture = an.CultureName; // "ja" など
-                        if (!string.IsNullOrEmpty(culture))
-                        {
-                            var baseDir = System.IO.Path.Combine(
-                                Kiritori.Services.Extensions.ExtensionsPaths.Root, "i18n", culture);
-                            var resPath = System.IO.Path.Combine(baseDir, "Kiritori.resources.dll");
-                            Kiritori.Services.Logging.Log.Debug("[AssemblyResolve] Resource " + culture + " => " + resPath, "Startup");
-                            if (System.IO.File.Exists(resPath))
-                                return System.Reflection.Assembly.LoadFrom(resPath);
-                        }
-                    }
-                    // // 2) Toast 拡張（導入・有効なときのみ）
-                    // if (Kiritori.Services.Extensions.ExtensionsManager.IsInstalled("toast") &&
-                    //     Kiritori.Services.Extensions.ExtensionsManager.IsEnabled("toast"))
-                    // {
-                    //     var ver = Kiritori.Services.Extensions.ExtensionsManager.InstalledVersion("toast") ?? "1.0.0";
-                    //     var dir = System.IO.Path.Combine(
-                    //         Kiritori.Services.Extensions.ExtensionsPaths.Root, "bin", "toast", ver);
-                    //     var name = an.Name + ".dll";
-                    //     var p = System.IO.Path.Combine(dir, name);
-                    //     Kiritori.Services.Logging.Log.Debug("[AssemblyResolve] Toast " + name + " => " + p, "Startup");
-                    //     if (System.IO.File.Exists(p))
-                    //         return System.Reflection.Assembly.LoadFrom(p);
-                    // }
-                }
-                catch
-                {
-                    // 失敗時は null を返して標準解決に委ねる
-                }
-
-                return null;
-            };
-        }
-
-        static void InstallSatellitesFromAppFolder()
-        {
-            try
-            {
-                var appI18n = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "i18n");
-                if (!Directory.Exists(appI18n)) return;
-
-                var destRoot = Path.Combine(ExtensionsPaths.Root, "i18n"); // 既に使っている場所
-                Directory.CreateDirectory(destRoot);
-
-                foreach (var culDir in Directory.EnumerateDirectories(appI18n)) // 例: ...\i18n\ja
-                {
-                    var cul = Path.GetFileName(culDir);
-                    var src = Path.Combine(culDir, "Kiritori.resources.dll");
-                    if (!File.Exists(src)) continue;
-
-                    var destDir = Path.Combine(destRoot, cul);
-                    var dest = Path.Combine(destDir, "Kiritori.resources.dll");
-                    Directory.CreateDirectory(destDir);
-
-                    // 既にある場合はサイズ/更新時刻で簡易判定して上書き（必要ならバージョン比較でもOK）
-                    bool needCopy = !File.Exists(dest)
-                                || new FileInfo(src).Length != new FileInfo(dest).Length
-                                || File.GetLastWriteTimeUtc(src) > File.GetLastWriteTimeUtc(dest);
-
-                    if (needCopy)
-                    {
-                        File.Copy(src, dest, true);
-                        Log.Info($"[i18n] Installed/updated '{cul}' to {dest}", "Startup");
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Debug("[i18n] Install failed: " + ex, "Startup");
-            }
-        }
-
         private static void EarlyExtensionsInit()
         {
             try
@@ -325,30 +296,30 @@ namespace Kiritori
                 ? new AppStartupOptions { Mode = AppStartupMode.Viewer, ImagePaths = files }
                 : new AppStartupOptions { Mode = AppStartupMode.Normal };
         }
-        static void HealUserConfig()
+        internal static bool SettingsRecoveredThisLaunch { get; private set; }
+
+        static string HealUserConfig()
         {
+            var settings = Kiritori.Properties.Settings.Default;
             try
             {
-                var settings = Kiritori.Properties.Settings.Default;
                 if (settings.UpgradeRequired)
                 {
                     settings.Upgrade();
                     settings.UpgradeRequired = false;
                     settings.Save();
                 }
+                return null;
             }
             catch (ConfigurationErrorsException ex)
             {
-                var bad = (ex.InnerException as ConfigurationErrorsException)?.Filename;
-                if (!string.IsNullOrEmpty(bad) && File.Exists(bad))
+                var locations = Services.Settings.UserConfigRecovery.GetProviderLocations(settings);
+                return Services.Settings.UserConfigRecovery.Recover(ex, locations, () =>
                 {
-                    try { File.Delete(bad); } catch { }
-                    var settings = Kiritori.Properties.Settings.Default;
                     settings.Reload();
                     settings.UpgradeRequired = false;
                     settings.Save();
-                    Log.Debug("user.config reset: " + bad, "Startup");
-                }
+                });
             }
         }
         private static bool IsKnownUiaDgvBug(Exception ex)

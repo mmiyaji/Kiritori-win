@@ -1,5 +1,6 @@
-﻿using Kiritori.Helpers;
+using Kiritori.Helpers;
 using Kiritori.Services.History;
+using Kiritori.Services.Extensions;
 using Kiritori.Services.Logging;
 using Kiritori.Services.Recording;
 using System;
@@ -23,13 +24,11 @@ namespace Kiritori.Views.LiveCapture
     {
         public int GifFps { get; set; } = 10;
         public bool UseOptimization { get; set; } = true;
-        public int HashStep { get; set; } = 8;
         public int MaxWidth { get; set; } = 0; // あれば
-        public bool Posterize { get; set; } = true;
     }
     public partial class LivePreviewWindow : Form
     {
-        private LiveCaptureBackend _backend;
+        private volatile LiveCaptureBackend _backend;
         private Bitmap _latest;
         private Bitmap _effectFrame;
         private Bitmap _effectSource;
@@ -40,8 +39,9 @@ namespace Kiritori.Views.LiveCapture
         private bool _tempExcludeUntilFirstFrame = false;
         private readonly object _frameSync = new object();
         private int _frameInvalidatePending;
-        public Rectangle CaptureRect { get; set; }   // 論理px（スクリーン座標）
+        public Rectangle CaptureRect { get; set; }   // Physical virtual-desktop pixels.
         public Rectangle SourceRectPhysical { get; set; } = Rectangle.Empty;
+        internal CaptureSourceIdentity SelectedCaptureSource { set => _selectedSourceIdentity = value; }
         public bool AutoTopMost { get; set; } = true;
         private ContextMenuStrip _ctx;
         private ToolStripMenuItem
@@ -55,7 +55,7 @@ namespace Kiritori.Views.LiveCapture
             _miRecording, _miPrivacy, _miRecordingGif;
 
         private float _zoom = 1.0f;     // 表示倍率（1.0=100%）
-        private bool _paused = false;
+        private volatile bool _paused = false;
         private int _closing;
         public MainApplication MainApp { get; set; }
         private TitleIconBadger _iconBadge;
@@ -103,7 +103,7 @@ namespace Kiritori.Views.LiveCapture
         private const int HOVER_ALPHA_OFF = 0;
 
         // private Stopwatch _fpsWatch = new Stopwatch();
-        private int _maxFps = 15; // 0 = 無制限
+        private volatile int _maxFps = 15; // 0 = unlimited
         private ToolStripMenuItem _miFpsRoot;
         private ToolStripMenuItem[] _miFpsItems;
         private readonly int[] _fpsChoices = new[] { 5, 10, 15, 30, 60, 0 }; // 0=無制限
@@ -119,7 +119,8 @@ namespace Kiritori.Views.LiveCapture
         private readonly int _overlayDurationMs = 2000;
         private readonly int _overlayFadeMs = 300;
         private System.Windows.Forms.Timer _overlayTimer;
-        private Font _overlayFont = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Point);
+        private Font _overlayFont = UiFont.Create(10f);
+        private string _paintFontCulture;
         // private int _dpi = 96;
 
 
@@ -152,8 +153,6 @@ namespace Kiritori.Views.LiveCapture
         //private int _frameCount = 0;
         private int _fps = 0;
         private System.Threading.Timer _perfTimer;
-        private readonly Stopwatch _presentWatch = new Stopwatch(); // スロットリング用
-        private readonly Stopwatch _fpsWindowWatch = new Stopwatch(); // 1秒ウィンドウ用
         private readonly Process _currentProcess = Process.GetCurrentProcess();
         private TimeSpan _lastCpuTime;
         private double _cpuUsage = 0;
@@ -167,7 +166,7 @@ namespace Kiritori.Views.LiveCapture
         private Size _lastFrameSize = Size.Empty;      // 直近に「表示した」フレームの元画像サイズ
         private Size _lastPresentedClientSize = Size.Empty; // 直近に「表示した」時点の ClientSize
         private const int GOLDEN_RATIO = unchecked((int)0x9e3779b9);
-        private RenderPolicy _policy = RenderPolicy.AlwaysDraw;
+        private volatile RenderPolicy _policy = RenderPolicy.AlwaysDraw;
         private bool _forceDrawOnResize = true;
         // スキップ用の基準
         private Bitmap _lastPresentedFrame;
@@ -176,29 +175,28 @@ namespace Kiritori.Views.LiveCapture
         private long _hashTimeTicksTotal = 0, _drawTimeTicksTotal = 0;
         private int _hashCount = 0, _drawCount = 0, _skipCount = 0;
         private int _adaptiveSkipStreak = 0;
-        private int _effectiveBackendFps = -1;
+        private volatile int _effectiveBackendFps = -1;
         private LiveCaptureBackendMode _captureBackendMode = LiveCaptureBackendMode.Auto;
         private string _effectiveCaptureBackend = "GDI";
-        private int _backendFallbackPending;
         private const int AdaptiveThrottleAfterSkips = 8;
-        private const int AdaptiveThrottledFps = 5;
-        private const int IdleThrottledFps = 1;
         private int _srcCount = 0;   // 1秒窓の“入力(到来)”フレーム数
         private int _dispCount = 0;  // 1秒窓の“描画”フレーム数
         private int _srcFps = 0;     // 表示用：直近1秒の入力FPS
         private int _dispFps = 0;    // 表示用：直近1秒の描画FPS
         // 閉じるボタン
-        private Rectangle _closeBtnRect = Rectangle.Empty;
+        private Rectangle _lastInlineClosePaint;
         private bool _hoverClose = false;
         private bool _closeDown = false;
         private bool _windowHot = false; // マウスがウィンドウ上にあるか
         // タイトルバーがある時は OS の×があるので自前は非表示にする
         private bool ShouldShowInlineClose() => _captionHidden && _windowHot;
-        private bool _privacyExclusionEnabled = true; // 現在の状態（true=映らない）
+        private CaptureExclusionState _privacyState = CaptureExclusionState.Unknown;
+        private volatile bool _privacyFailure;
+        private bool _privacyRequired = Properties.Settings.Default.LivePreviewPrivacyMode;
                                                       // private bool _closing = false;
         private bool _deferReveal = true;       // 最初は隠しておく
-        private bool _shownOnce = false;        // OnShown を通過したか
-        private bool _firstFrameReady = false;  // 初回フレームが用意できたか
+        private volatile bool _shownOnce = false;        // OnShown を通過したか
+        private volatile bool _firstFrameReady = false;  // 初回フレームが用意できたか
         private DateTime _revealStart;
         private System.Windows.Forms.Timer _revealGuard;
 
@@ -211,11 +209,12 @@ namespace Kiritori.Views.LiveCapture
         private Stopwatch _gifTick = new Stopwatch();
         private readonly object _gifSync = new object();
         private System.Diagnostics.Stopwatch _gifClock = new System.Diagnostics.Stopwatch();
-        private int _gifLastMs = 0;            // 最後にサンプルした時刻(ms)
+        private long _gifLastMs = -1;            // 最後にサンプルした時刻(ms)
         private int _gifPendingDelayCs = 0;    // 直近フレームに積む遅延(centiseconds)
-        private int _gifMinIntervalCs = 10;    // 目標FPSから算出 (例: 10fps → 10cs)
         private int _gifStopGate = 0; // 0:未停止, 1:停止中
         private System.Windows.Forms.Timer _gifLimitTimer;
+        private CancellationTokenSource _gifStartCts;
+        private readonly FrameRateDeadline _gifInputDeadline = new FrameRateDeadline(Stopwatch.Frequency);
         private static bool _gifStartNoticeShownOnce = false;
         private bool _suppressGifCheckedChanged = false; // チェックイベントの一時無効化
         private int _gifIgnoreUntilTick = 0;             // このTickまではフレーム無視
@@ -224,7 +223,16 @@ namespace Kiritori.Views.LiveCapture
         private const int GifMaxBufferedFrames = 1800;
         private const long GifMaxBufferedBytes = 512L * 1024 * 1024;
         private long _gifBufferedBytes;
-        private long _gifQueuedBytes; // includes queued frames and the frame currently processed by the worker
+        private long _gifQueuedBytes; // queued, worker-owned, and one trailing raw sample
+        private Bitmap _gifTrailingFrame;
+        private LiveFrameEffect _gifTrailingEffect;
+        private int _gifTrailingMosaic;
+        private LiveCaptureBackend _gifTrailingBackend;
+        private int _gifTrailingGeneration;
+        private long _gifTrailingCapturedMs;
+        private System.Threading.Timer _gifTrailingTimer;
+        private int _gifObservedGeneration = -1;
+        private long _gifObservedSequence;
         // GIFワーカースレッド（前処理を非同期化）
         private BlockingCollection<(Bitmap bmp, int deltaCs)> _gifQueue;
         private Thread _gifWorkerThread;
@@ -244,6 +252,7 @@ namespace Kiritori.Views.LiveCapture
         public LivePreviewWindow()
         {
             InitializeComponent();
+            UiFont.Bind(this, 9f);
             this.DoubleBuffered = true;
             this.AutoScaleMode = AutoScaleMode.Dpi;
             this.AutoScaleDimensions = new System.Drawing.SizeF(96F, 96F);
@@ -269,7 +278,7 @@ namespace Kiritori.Views.LiveCapture
             try
             {
                 var v = Properties.Settings.Default.LivePreviewMaxFps;
-                _maxFps = (v >= 0) ? v : 15;
+                _maxFps = LiveFrameDemand.NormalizePreviewFps(v);
             }
             catch { _maxFps = 15; }
             try
@@ -292,6 +301,8 @@ namespace Kiritori.Views.LiveCapture
                 {
                     int nv = Properties.Settings.Default.LivePreviewRenderPolicy;
                     _policy = ParseRenderPolicy(nv);
+                    if (_policy != RenderPolicy.AlwaysDraw && _directGpuBackend != null)
+                        RequestCpuFallback("render policy");
                     ApplyBackendFrameOwnershipMode();
                     Log.Debug($"RenderPolicy changed to: {_policy}", "LivePreview");
                 }
@@ -327,8 +338,6 @@ namespace Kiritori.Views.LiveCapture
             this.BackColor = Color.Black;
 
             // _fpsWatch.Start();
-            _presentWatch.Start();
-            _fpsWindowWatch.Start();
 
             // 1秒ごとにCPU/メモリ更新
             // _perfTimer = new System.Threading.Timer(UpdatePerf, null, 1000, 1000);
@@ -355,45 +364,22 @@ namespace Kiritori.Views.LiveCapture
 
         private void RevealIfReady()
         {
-            if (!_deferReveal) return;
+            if (_privacyFailure || !_deferReveal) return;
             if (!_shownOnce || !_firstFrameReady) return;
 
-            this.Opacity = 1.0;      // ← この瞬間にだけ“見せる”
+            if (!SetPrivacyCheckedOpacity(1.0)) return;
             _deferReveal = false;
             try { _revealGuard?.Stop(); } catch { }
             Log.Debug("[LivePreview] Revealed (Opacity=1)", "LivePreview");
         }
 
-        private void MoveThenResizePhysicalWithLogs(string tag, bool topMost)
-        {
-            // 位置合わせ（※これが内部で“論理サイズ”に変えるので、この後でサイズを上書きする）
-            WindowAligner.MoveFormToMatchClient(this, CaptureRect, topMost: topMost);
-            Log.Debug($"{tag}: after Move: Client={this.ClientSize.Width}x{this.ClientSize.Height}, Bounds=({this.Left},{this.Top}) {this.Width}x{this.Height}, Insets {InsetsStr(GetNcInsets())}", "LivePreview");
+        private Rectangle PhysicalCaptureRect =>
+            DpiUtil.ResolvePhysicalCapture(SourceRectPhysical, CaptureRect);
 
-            // 物理サイズへ上書き
-            ResizeToKeepClient(GetDesiredClientPhysical());
-            Log.Debug($"{tag}: after ResizePhysical: Client={this.ClientSize.Width}x{this.ClientSize.Height}, Bounds=({this.Left},{this.Top}) {this.Width}x{this.Height}, Insets {InsetsStr(GetNcInsets())}", "LivePreview");
-        }
-        private Size GetDesiredClientLogical()
-        {
-            // 表示先（このウィンドウが居るモニタ）の論理pxに合わせる
-            float sDst = this.DeviceDpi / 96f;
+        private Size GetDesiredClientPhysical() =>
+            DpiUtil.ZoomPhysicalSize(PhysicalCaptureRect, _zoom);
 
-            if (!SourceRectPhysical.IsEmpty)
-            {
-                int w = (int)Math.Round(SourceRectPhysical.Width / sDst * _zoom);
-                int h = (int)Math.Round(SourceRectPhysical.Height / sDst * _zoom);
-                return new Size(w, h);
-            }
-
-            // フォールバック：CaptureRect(論理)→物理→表示先論理
-            var rPhys = DpiUtil.LogicalToPhysical(CaptureRect);
-            int w2 = (int)Math.Round(rPhys.Width / sDst * _zoom);
-            int h2 = (int)Math.Round(rPhys.Height / sDst * _zoom);
-            return new Size(w2, h2);
-        }
-
-        private void SnapClientSizeLogical(Size wantClientLog, string tag)
+        private void SnapClientSizePhysical(Size wantClientPhysical, string tag)
         {
             // 現在のInsetsを使って外形を再計算 → 実測Client差分ぶんだけ詰める
             const int MAX_ITERS = 4;
@@ -403,18 +389,19 @@ namespace Kiritori.Views.LiveCapture
                 int curW = crc.Right - crc.Left;
                 int curH = crc.Bottom - crc.Top;
 
-                int dW = wantClientLog.Width - curW;
-                int dH = wantClientLog.Height - curH;
+                int dW = wantClientPhysical.Width - curW;
+                int dH = wantClientPhysical.Height - curH;
                 if (dW == 0 && dH == 0) break;
 
                 var ins = GetNcInsets();
-                int outerW = wantClientLog.Width + ins.Left + ins.Right;
-                int outerH = wantClientLog.Height + ins.Top + ins.Bottom;
+                int outerW = wantClientPhysical.Width + ins.Left + ins.Right;
+                int outerH = wantClientPhysical.Height + ins.Top + ins.Bottom;
 
-                Log.Debug($"{tag}: SizeSnap#{i} cur={curW}x{curH} -> want={wantClientLog.Width}x{wantClientLog.Height} outer={outerW}x{outerH}", "LivePreview");
+                Log.Debug($"{tag}: SizeSnap#{i} cur={curW}x{curH} -> want={wantClientPhysical.Width}x{wantClientPhysical.Height} outer={outerW}x{outerH}", "LivePreview");
 
                 SetWindowPos(this.Handle, IntPtr.Zero, this.Left, this.Top,
                     outerW, outerH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                if (!EnsureRequiredCaptureExclusion()) return;
             }
         }
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -596,30 +583,7 @@ namespace Kiritori.Views.LiveCapture
                 gdi.TransferFrameOwnership = UsesTransferFrameOwnership();
         }
 
-        private void SetBackendFps(int fps)
-        {
-            var backend = _backend;
-            if (backend == null) return;
-            if (_effectiveBackendFps == fps) return;
-            backend.MaxFps = fps;
-            _effectiveBackendFps = fps;
-            Log.Info($"BackendFpsChanged: Backend={_effectiveCaptureBackend}, BackendFps={fps}, IdleThrottle={ShouldIdleThrottle()}, Policy={_policy}, AdaptiveSkipStreak={_adaptiveSkipStreak}", "LivePreview");
-        }
-
-        private void StopCaptureBackend()
-        {
-            var backend = _backend;
-            _backend = null;
-            if (backend == null) return;
-            try { backend.FrameArrived -= OnFrameArrived; } catch { }
-            if (backend is WindowsGraphicsCaptureBackend gpu)
-            {
-                try { gpu.CaptureFailed -= OnGpuCaptureFailed; } catch { }
-            }
-            try { backend.Dispose(); } catch { }
-        }
-
-        private bool TryStartGpuBackend(Rectangle logical, Rectangle physical, out Exception error)
+        private bool TryStartGpuBackend(Rectangle physical, out Exception error)
         {
             error = null;
             if (!WindowsGraphicsCaptureBackend.CanCapture(physical, out string reason))
@@ -627,74 +591,69 @@ namespace Kiritori.Views.LiveCapture
                 error = new NotSupportedException(reason);
                 return false;
             }
-
             var backend = new WindowsGraphicsCaptureBackend
             {
-                MaxFps = _maxFps,
-                CaptureRect = logical,
+                CaptureRect = physical,
                 CaptureRectPhysical = physical,
+                SourceIdentity = _selectedSourceIdentity,
             };
-            backend.FrameArrived += OnFrameArrived;
-            backend.CaptureFailed += OnGpuCaptureFailed;
-            try
-            {
-                backend.Start();
-                _backend = backend;
-                _effectiveCaptureBackend = "GPU/WGC";
-                _effectiveBackendFps = _maxFps;
-                Log.Info("LivePreview capture backend started: GPU/WGC", "LivePreview");
-                return true;
-            }
+            TryConfigureDirectPreview(backend);
+            if (_privacyFailure) { backend.Dispose(); return false; }
+            try { AttachBackend(backend, "GPU/WGC"); return true; }
             catch (Exception ex)
             {
                 error = ex;
-                try { backend.FrameArrived -= OnFrameArrived; } catch { }
-                try { backend.CaptureFailed -= OnGpuCaptureFailed; } catch { }
+                RetireDirectUi(backend, "backend initialization");
                 try { backend.Dispose(); } catch { }
                 return false;
             }
         }
 
-        private void StartGdiBackend(Rectangle logical, Rectangle physical)
+        private void StartGdiBackend(Rectangle physical)
         {
             var backend = new GdiCaptureBackend
             {
-                MaxFps = _maxFps,
-                CaptureRect = logical,
+                CaptureRect = physical,
                 CaptureRectPhysical = physical,
+                SourceIdentity = _selectedSourceIdentity,
                 TransferFrameOwnership = UsesTransferFrameOwnership(),
-                ExcludeWindow = this.Handle,
+                ExcludeWindow = _privacyState == CaptureExclusionState.Excluded ? Handle : IntPtr.Zero,
             };
-            backend.FrameArrived += OnFrameArrived;
-            backend.Start();
-            _backend = backend;
-            _effectiveCaptureBackend = "GDI";
-            _effectiveBackendFps = _maxFps;
-            Log.Info("LivePreview capture backend started: GDI", "LivePreview");
+            try { AttachBackend(backend, "GDI"); }
+            catch { try { backend.Dispose(); } catch { } throw; }
         }
 
         private void StartSelectedCaptureBackend(bool showFallbackOverlay)
         {
-            Rectangle logical = CaptureRect;
-            Rectangle physical = !SourceRectPhysical.IsEmpty
-                ? SourceRectPhysical
-                : DpiUtil.LogicalToPhysical(logical);
+            if (_sourceChanged || _privacyFailure) return;
+            Rectangle physical = PhysicalCaptureRect;
 
             bool wantsGpu = _captureBackendMode != LiveCaptureBackendMode.Gdi;
             Exception gpuError = null;
-            if (wantsGpu && TryStartGpuBackend(logical, physical, out gpuError))
+            if (wantsGpu && TryStartGpuBackend(physical, out gpuError))
                 return;
+            if (_privacyFailure) return;
 
             if (wantsGpu)
             {
                 Log.Warn("GPU capture unavailable; falling back to GDI: " + gpuError?.Message, "LivePreview");
-                if (showFallbackOverlay) ShowOverlay("GPU UNAVAILABLE - USING GDI");
+                if (showFallbackOverlay) ShowOverlay(SR.T("Overlay.GpuUnavailable", "GPU UNAVAILABLE - USING GDI"));
             }
-            StartGdiBackend(logical, physical);
+            if (gpuError is CaptureSourceChangedException || _selectedSourceIdentity == null ||
+                !_selectedSourceIdentity.Matches(physical))
+            {
+                HandleSourceChanged();
+                return;
+            }
+            try { StartGdiBackend(physical); }
+            catch (CaptureSourceChangedException) { HandleSourceChanged(); }
         }
 
-        private void RestartCaptureBackend(LiveCaptureBackendMode mode)
+        private async void RestartCaptureBackend(LiveCaptureBackendMode mode)
         {
+            if (_sourceChanged || _privacyFailure) return;
+            if (_directGpuBackend != null && !await EnsureCpuPreviewAsync("capture backend change")) return;
+            if (_sourceChanged || _privacyFailure || IsDisposed || Disposing) return;
             _captureBackendMode = mode;
             if (Properties.Settings.Default.LivePreviewCaptureBackend != (int)mode)
             {
@@ -702,50 +661,13 @@ namespace Kiritori.Views.LiveCapture
                 try { Properties.Settings.Default.Save(); } catch { }
             }
 
-            bool wantExclude = Properties.Settings.Default.LivePreviewPrivacyMode;
-            ApplyCaptureExclusion(true);
-            _tempExcludeUntilFirstFrame = !wantExclude;
+            if (!PrepareCaptureExclusion()) return;
             StopCaptureBackend();
             StartSelectedCaptureBackend(showFallbackOverlay: true);
-            ShowOverlay("CAPTURE: " + _effectiveCaptureBackend);
+            if (_sourceChanged) return;
+            ShowOverlay(SR.F("Overlay.Backend", "CAPTURE: {0}", _effectiveCaptureBackend));
             ResetFpsWindow();
             SyncBackendMenuChecks();
-        }
-
-        private void OnGpuCaptureFailed(Exception error)
-        {
-            if (Interlocked.Exchange(ref _backendFallbackPending, 1) != 0) return;
-            try
-            {
-                if (!IsHandleCreated || IsDisposed || Disposing)
-                {
-                    Interlocked.Exchange(ref _backendFallbackPending, 0);
-                    return;
-                }
-                BeginInvoke((Action)(() =>
-                {
-                    try
-                    {
-                        if (IsDisposed || Disposing || !(_backend is WindowsGraphicsCaptureBackend)) return;
-                        Log.Warn("GPU capture stopped; switching to GDI: " + error?.Message, "LivePreview");
-                        StopCaptureBackend();
-                        Rectangle physical = !SourceRectPhysical.IsEmpty
-                            ? SourceRectPhysical
-                            : DpiUtil.LogicalToPhysical(CaptureRect);
-                        StartGdiBackend(CaptureRect, physical);
-                        ShowOverlay("GPU ERROR - USING GDI");
-                        SyncBackendMenuChecks();
-                    }
-                    finally
-                    {
-                        Interlocked.Exchange(ref _backendFallbackPending, 0);
-                    }
-                }));
-            }
-            catch
-            {
-                Interlocked.Exchange(ref _backendFallbackPending, 0);
-            }
         }
 
         private void SyncBackendMenuChecks()
@@ -755,51 +677,6 @@ namespace Kiritori.Views.LiveCapture
             _miBackendGpu.Checked = _captureBackendMode == LiveCaptureBackendMode.WindowsGraphicsCapture;
             _miBackendGdi.Checked = _captureBackendMode == LiveCaptureBackendMode.Gdi;
             _miBackendRoot.Text = $"{SR.T("Menu.CaptureBackend", "Capture backend")} ({_effectiveCaptureBackend})";
-        }
-
-        private bool ShouldIdleThrottle()
-        {
-            return _paused || this.WindowState == FormWindowState.Minimized || !this.Visible;
-        }
-
-        private void ApplyEffectiveBackendFps()
-        {
-            if (ShouldIdleThrottle())
-            {
-                SetBackendFps(IdleThrottledFps);
-                return;
-            }
-
-            if (_policy == RenderPolicy.AdaptiveHashThrottle && _adaptiveSkipStreak >= AdaptiveThrottleAfterSkips)
-                SetBackendFps(AdaptiveThrottledFps);
-            else
-                SetBackendFps(_maxFps);
-        }
-
-        private void RestoreBackendFps()
-        {
-            _adaptiveSkipStreak = 0;
-            ApplyEffectiveBackendFps();
-        }
-
-        private void UpdateAdaptiveThrottle(bool skipped)
-        {
-            if (_policy != RenderPolicy.AdaptiveHashThrottle)
-            {
-                _adaptiveSkipStreak = 0;
-                ApplyEffectiveBackendFps();
-                return;
-            }
-
-            if (skipped)
-            {
-                if (_adaptiveSkipStreak < int.MaxValue) _adaptiveSkipStreak++;
-            }
-            else
-            {
-                _adaptiveSkipStreak = 0;
-            }
-            ApplyEffectiveBackendFps();
         }
 
         // ===== HUD/枠 初期化（タイマーなど） =====
@@ -877,6 +754,8 @@ namespace Kiritori.Views.LiveCapture
         private Rectangle _overlayLastRect = Rectangle.Empty;
         private Rectangle ComputeOverlayRect(Graphics g, string text)
         {
+            EnsureLivePaintFonts();
+            if (_overlayFont == null) return Rectangle.Empty;
             float scale = this.DeviceDpi / 96f;
             int padding = (int)Math.Ceiling(10 * scale);
             int margin = (int)Math.Ceiling(12 * scale);
@@ -921,34 +800,28 @@ namespace Kiritori.Views.LiveCapture
 
         private int DpiScale(int px) => (int)Math.Round(px * this.DeviceDpi / 96.0);
 
+        private static Rectangle CalculatePlaybackHudRect(Size size, int dpi)
+        {
+            float scale = Math.Max(1, dpi) / 96f;
+            int safePad = Math.Max(1, (int)Math.Round(8 * scale));
+            int maxD = Math.Min(size.Width, size.Height) - safePad * 2;
+            int d = Math.Min(Math.Max(1, (int)Math.Round(120 * scale)), maxD);
+            int minD = Math.Max(1, (int)Math.Round(56 * scale));
+            if (d < minD) return Rectangle.Empty;
+            return new Rectangle((size.Width - d) / 2, (size.Height - d) / 2, d, d);
+        }
+
         private void CenterOverlay()
         {
             if (_inSizingLoop) return;
-            int clientW = this.ClientSize.Width;
-            int clientH = this.ClientSize.Height;
-
-            int safePad = DpiScale(8);
-            if (clientW <= safePad * 2 || clientH <= safePad * 2)
-            {
-                _hudRect = Rectangle.Empty;
-                return;
-            }
-
-            int desiredD = DpiScale(120);
-            int maxD = Math.Min(clientW, clientH) - safePad * 2;
-            int minD = DpiScale(56);
-
-            int d = Math.Min(desiredD, maxD);
-            if (d < minD) { _hudRect = Rectangle.Empty; return; }
-
-            _hudRect = new Rectangle((clientW - d) / 2, (clientH - d) / 2, d, d);
+            _hudRect = CalculatePlaybackHudRect(ClientSize, DeviceDpi);
         }
 
         private void WireHoverHandlers()
         {
             this.MouseEnter += (s, e) =>
             {
-                _windowHot = true;
+                SetInlineCloseWindowHot(true);
                 ShowPlaybackOverlay(); // ← PAUSE中でも通常どおり点灯
             };
 
@@ -973,8 +846,7 @@ namespace Kiritori.Views.LiveCapture
 
             this.MouseLeave += (s, e) =>
             {
-                _windowHot = false;
-                if (_hoverClose) { _hoverClose = false; Invalidate(GetCloseRect()); }
+                SetInlineCloseWindowHot(false);
 
                 _hudHot = _hudDown = false;
                 _hoverTargetAlpha = HOVER_ALPHA_OFF;
@@ -999,7 +871,8 @@ namespace Kiritori.Views.LiveCapture
                 var client = this.PointToClient(screen);
                 bool inside = this.Visible && this.ClientRectangle.Contains(client);
 
-                _windowHot = inside;
+                SetInlineCloseWindowHot(inside);
+                UpdateCloseHover(client);
 
                 // HUDは中にいる時だけ点灯、枠は即時 ON/OFF
                 _hudTargetAlpha = (inside && !_hudRect.IsEmpty) ? 140 : 0;
@@ -1069,74 +942,134 @@ namespace Kiritori.Views.LiveCapture
                 Log.Error($"FadeOutOverlay early exit failed: {ex.Message}", "LivePreview");
             }
         }
-        private Rectangle GetCloseRect()
+        // The painted plate and hit target share the same rectangle. Keep
+        // clear of the native resize border, including tiny preview windows.
+        private static Rectangle CalculateInlineCloseRect(Size size, int dpi)
         {
-            // DPI 対応のパディングとサイズ（SnapWindow と同等の見え方）
-            int pad = DpiScale(6);
-            int sz = DpiScale(20);
-            // クライアント右上に配置（タイトルバー非表示時のみ）
-            return new Rectangle(ClientSize.Width - pad - sz, pad, sz, sz);
+            float scale = Math.Max(1, dpi) / 96f;
+            int preferred = Math.Max(1, (int)Math.Round(32 * scale));
+            int minimum = Math.Max(1, (int)Math.Round(24 * scale));
+            int preferredPad = Math.Max(1, (int)Math.Round(16 * scale));
+            int safePad = Math.Max(8, dpi * 8 / 96) + 1;
+            int shortest = Math.Min(size.Width, size.Height);
+            int pad = Math.Min(preferredPad, (shortest - minimum) / 2);
+            if (pad < safePad) return Rectangle.Empty;
+            int button = Math.Min(preferred, shortest - 2 * pad);
+            if (button < minimum) return Rectangle.Empty;
+            var hud = CalculatePlaybackHudRect(size, dpi);
+            var center = new Point(size.Width / 2, size.Height / 2);
+            // Keep center double-click playback available even below the
+            // HUD's minimum display size.
+            bool CanPlace(Rectangle candidate) =>
+                !candidate.IntersectsWith(hud) && !candidate.Contains(center);
+            var close = new Rectangle(size.Width - pad - button, pad, button, button);
+            if (CanPlace(close)) return close;
+
+            // The HUD's entire rectangle is clickable, not just its circular
+            // artwork. Try a compact corner button with equal safe margins;
+            // if there is still no room, retain play/pause and use the existing
+            // context-menu Close or Alt+F4. Never overlap a destructive target
+            // with playback, even while the HUD is fading in/out.
+            close = new Rectangle(size.Width - pad - minimum, pad, minimum, minimum);
+            if (CanPlace(close)) return close;
+            close = new Rectangle(size.Width - safePad - minimum, safePad, minimum, minimum);
+            return CanPlace(close) ? close : Rectangle.Empty;
+        }
+
+        private Rectangle GetCloseRect() => CalculateInlineCloseRect(ClientSize, DeviceDpi);
+
+        private void SetInlineCloseWindowHot(bool hot)
+        {
+            if (_windowHot == hot) return;
+            _windowHot = hot;
+            if (!hot) _hoverClose = false;
+            var rect = GetCloseRect();
+            if (!rect.IsEmpty) Invalidate(rect);
         }
 
         private void DrawInlineClose(Graphics g)
         {
-            if (!ShouldShowInlineClose()) return;
+            var rect = ShouldShowInlineClose() ? GetCloseRect() : Rectangle.Empty;
+            if (_hudAlpha > 0 && rect.IntersectsWith(_hudRect)) rect = Rectangle.Empty;
+            _lastInlineClosePaint = rect;
+            if (rect.IsEmpty) return;
 
-            _closeBtnRect = GetCloseRect();
+            bool highContrast = SystemInformation.HighContrast;
+            bool pressed = _hoverClose && _closeDown;
+            var back = highContrast
+                ? (_hoverClose ? SystemColors.Highlight : SystemColors.Window)
+                : pressed ? Color.FromArgb(139, 47, 50)
+                : _hoverClose ? Color.FromArgb(105, 55, 59)
+                : Color.FromArgb(238, 47, 49, 53);
+            var edge = highContrast ? (_hoverClose ? SystemColors.HighlightText : SystemColors.WindowText)
+                : Color.FromArgb(205, 104, 108, 114);
+            var icon = highContrast ? (_hoverClose ? SystemColors.HighlightText : SystemColors.WindowText)
+                : Color.WhiteSmoke;
 
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-
-            // 常時背景（薄いグレー透明丸）
-            int baseAlpha = 40;  // 非ホバー時の背景透明度（0=なし, 255=不透明）
-            int hoverAlpha = 90; // ホバー時の背景透明度
-
-            int alpha = _hoverClose ? hoverAlpha : baseAlpha;
-            using (var bg = new SolidBrush(Color.FromArgb(alpha, 0, 0, 0)))
+            var state = g.Save();
+            try
             {
-                g.FillEllipse(bg, _closeBtnRect);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                var frame = new Rectangle(rect.Left, rect.Top, rect.Width - 1, rect.Height - 1);
+                int radius = Math.Min(Math.Max(1, DpiScale(7)), frame.Width / 2);
+                using (var path = RoundedRect(frame, radius))
+                using (var brush = new SolidBrush(back))
+                using (var pen = new Pen(edge, Math.Max(1f, DeviceDpi / 96f)))
+                {
+                    g.FillPath(brush, path);
+                    g.DrawPath(pen, path);
+                }
+                UiIcon.Draw(g, rect, UiIconKind.Close, icon, Math.Min(DpiScale(18), rect.Width - 2));
             }
+            finally { g.Restore(state); }
+        }
 
-            // X の線（ホバー時は太く）
-            int inset = Math.Max(2, DpiScale(4));
-            var r = Rectangle.Inflate(_closeBtnRect, -inset, -inset);
-            float w = _hoverClose
-                ? Math.Max(2f, (float)DpiScale(2))
-                : Math.Max(1.5f, (float)DpiScale(1)); // ← int キャスト注意
-            using (var pen = new Pen(Color.White, w))
+        private void InvalidateInlineCloseLayout()
+        {
+            // During a paused resize/DPI change no frame may arrive to repaint
+            // the old position. Invalidate both old and new rectangles.
+            if (!_lastInlineClosePaint.IsEmpty) Invalidate(_lastInlineClosePaint);
+            if (ShouldShowInlineClose())
             {
-                pen.StartCap = pen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
-                g.DrawLine(pen, r.Left, r.Top, r.Right, r.Bottom);
-                g.DrawLine(pen, r.Right, r.Top, r.Left, r.Bottom);
+                var rect = GetCloseRect();
+                if (!rect.IsEmpty) Invalidate(rect);
             }
+        }
 
-            // 枠のガイド（うっすら）
-            using (var guide = new Pen(Color.FromArgb(70, 255, 255, 255), 1))
-            {
-                g.DrawEllipse(guide, _closeBtnRect);
-            }
+        private void BeginInlineClosePress()
+        {
+            _closeDown = true;
+            _maybeDrag = _downOnHud = _hudDown = false;
+            Capture = true;
+            var rect = GetCloseRect();
+            if (!rect.IsEmpty) Invalidate(rect);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!_closeDown || Capture) return;
+            _closeDown = false;
+            var rect = GetCloseRect();
+            if (!rect.IsEmpty) Invalidate(rect);
         }
 
         private void UpdateCloseHover(Point clientPt)
         {
             bool old = _hoverClose;
-            _hoverClose = ShouldShowInlineClose() && GetCloseRect().Contains(clientPt);
+            _hoverClose = IsPointOverClose(clientPt);
 
             if (old != _hoverClose)
             {
-                Invalidate(GetCloseRect());
+                var rect = GetCloseRect();
+                if (!rect.IsEmpty) Invalidate(rect);
                 if (_hoverClose) Cursor = Cursors.Hand;
                 else if (_hudCursorIsHand) { /* HUDの手カーソルは既存で戻す */ }
                 else Cursor = Cursors.Default;
             }
         }
 
-
-        private Size GetDesiredClient() =>
-            new Size(
-                (int)Math.Round(CaptureRect.Width * _zoom),
-                (int)Math.Round(CaptureRect.Height * _zoom)
-            );
 
         private void ApplyTablessShadow(bool enable)
         {
@@ -1153,17 +1086,19 @@ namespace Kiritori.Views.LiveCapture
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            if (Volatile.Read(ref _closing) != 0) return;
             if (_perfTimer == null)
                 _perfTimer = new System.Threading.Timer(UpdatePerf, null, 1000, 1000);
             else
                 _perfTimer.Change(1000, 1000);
 
             // 自ウィンドウをキャプチャ除外に追加
-            if (Properties.Settings.Default.LivePreviewPrivacyMode)
-                TryExcludeFromCapture(this.Handle);
+            if ((_privacyRequired || _tempExcludeUntilFirstFrame) && !ApplyCaptureExclusion(true) && _shownOnce && _privacyRequired)
+                FailPrivacyClosed();
         }
         protected override void OnHandleDestroyed(EventArgs e)
         {
+            if (RecreatingHandle && _directGpuBackend != null) RequestCpuFallback("window handle recreation");
             if (!this.RecreatingHandle && _overlayTimer != null)
             {
                 _overlayTimer.Stop();
@@ -1179,8 +1114,10 @@ namespace Kiritori.Views.LiveCapture
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            if (_privacyFailure || !PrepareCaptureExclusion()) return;
             if (!_miTitlebar.Checked)
                 HideCaptionBarTemporarily();
+            if (_privacyFailure) return;
             _revealStart = DateTime.Now;
             _revealGuard = new System.Windows.Forms.Timer { Interval = 200 };
             _revealGuard.Tick += (s, _e) =>
@@ -1190,19 +1127,28 @@ namespace Kiritori.Views.LiveCapture
                 if (elapsed >= 1200)
                 {
                     Log.Debug("[LivePreview] RevealGuard: timeout -> force reveal", "LivePreview");
-                    this.Opacity = 1.0;
+                    if (!SetPrivacyCheckedOpacity(1.0)) return;
                     _deferReveal = false;
                     _revealGuard.Stop();
                 }
             };
             _revealGuard.Start();
 
-            var wantClient = GetDesiredClientLogical();
-            ResizeToKeepClient(wantClient);
+            var wantClient = GetDesiredClientPhysical();
             AlignClientTopLeftPhysical("OnLoad", AutoTopMost);
-            SnapClientSizeLogical(wantClient, "OnLoad");
+            ResizeToKeepClient(wantClient);
+            SnapClientSizePhysical(wantClient, "OnLoad");
+            if (_privacyFailure) return;
+            AlignClientTopLeftPhysical("OnLoad", AutoTopMost);
 
-            TrySyncFirstCaptureIntoLatest(CaptureRect);
+            try
+            {
+                if (_selectedSourceIdentity == null)
+                    _selectedSourceIdentity = CaptureSourceIdentity.Capture(PhysicalCaptureRect);
+                TrySyncFirstCaptureIntoLatest();
+            }
+            catch (CaptureSourceChangedException) { HandleSourceChanged(); }
+            StartFrameStatsTimer();
             Invalidate();
 
             try
@@ -1215,22 +1161,15 @@ namespace Kiritori.Views.LiveCapture
             catch { /* no-op */ }
 
             // プライバシーモードの初期値を先に決める
-            bool wantExclude = Properties.Settings.Default.LivePreviewPrivacyMode;
-
-            // ★ 初期は「必ず除外ON」で立ち上げる（自分写り防止）
-            // 設定がOFFでも、初回フレームまでだけはONにしておく
-            ApplyCaptureExclusion(true);
-            _tempExcludeUntilFirstFrame = !wantExclude;   // 後でOFFに戻す必要があるか
             StartSelectedCaptureBackend(showFallbackOverlay: true);
             SyncBackendMenuChecks();
 
             // 初期同期キャプチャ（自分が写らない状態で実施）
-            TrySyncFirstCaptureIntoLatest(CaptureRect);
             Log.Trace($"[LivePreview][BackendInit] {_effectiveCaptureBackend} backend started", "LivePreview");
 
             _iconBadge = new TitleIconBadger(this);
-            _iconBadge.SetState(LiveBadgeState.Rendering);
-            ShowOverlay("LIVE PREVIEW KIRITORI");
+            RefreshLiveBadgeState();
+            if (!_sourceChanged) ShowOverlay(SR.T("Overlay.LivePreview", "LIVE PREVIEW KIRITORI"));
         }
 
 
@@ -1254,6 +1193,18 @@ namespace Kiritori.Views.LiveCapture
             return 1.0f;
         }
 
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            var previousHud = GetHudInvalidateRect();
+            base.OnDpiChanged(e);
+            CenterOverlay();
+            var currentHud = GetHudInvalidateRect();
+            if (!previousHud.IsEmpty) Invalidate(previousHud);
+            if (!currentHud.IsEmpty) Invalidate(currentHud);
+            InvalidateInlineCloseLayout();
+            UpdateDirectPreviewActivity(_previewActive);
+        }
+
         protected override void OnResizeBegin(EventArgs e)
         {
             base.OnResizeBegin(e);
@@ -1271,6 +1222,7 @@ namespace Kiritori.Views.LiveCapture
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            InvalidateInlineCloseLayout();
 
             var oldInv = GetHudInvalidateRect();
             CenterOverlay();
@@ -1285,14 +1237,16 @@ namespace Kiritori.Views.LiveCapture
             if (_forceDrawOnResize)
                 _lastPresentedClientSize = Size.Empty;  // フォース再描画のトリガ
 
-            ApplyEffectiveBackendFps();
+            UpdatePreviewActivity();
         }
 
 
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            EnsureLivePaintFonts();
             var g = e.Graphics;
+            if (TryPaintDirectOverlay(g)) return;
 
             // _latest をロック下で直接描画（クローン不要）
             // 高FPS時またはGIF録画中はNearestNeighborで描画コストを下げる
@@ -1313,20 +1267,34 @@ namespace Kiritori.Views.LiveCapture
                         g.InterpolationMode = highLoad ? InterpolationMode.NearestNeighbor : InterpolationMode.Bilinear;
                         g.DrawImage(displayed, this.ClientRectangle);
                     }
+                    if (_paintedSequence != _frameSequence)
+                    {
+                        _paintedSequence = _frameSequence;
+                        Interlocked.Increment(ref _dispCount);
+                    }
                 }
             }
 
+            DrawLiveDecorations(g, false);
+        }
+
+        private void DrawLiveDecorations(Graphics g, bool directOverlay)
+        {
             DrawHud(g);
             DrawHoverFrame(g);
 
-            if (_showStats)
+            if (_showStats || _sourceChanged)
             {
                 int padX = DpiScale(6);
                 int padY = DpiScale(4);
 
-                if (_paused)
+                if (_paused || _sourceChanged)
                 {
-                    string msg = "PAUSED";
+                    string msg = _sourceChanged
+                        ? CaptureStoppedText()
+                        : IsRecordingActive()
+                            ? SR.T("Overlay.PreviewPausedRecording", "PREVIEW PAUSED · RECORDING")
+                            : SR.T("Overlay.Paused", "PAUSED");
                     var loc = new Point(DpiScale(10), DpiScale(10));
                     var sz = g.MeasureString(msg, _pausedFont);
                     var bgRect = new Rectangle(
@@ -1342,7 +1310,7 @@ namespace Kiritori.Views.LiveCapture
                 {
                     string info = string.Format("FPS: {0} / {1}  CPU: {2:F1}%  MEM: {3} MB  {4}/{5}",
                         _dispFps, _srcFps, _cpuUsage, _memUsage / 1024 / 1024,
-                        _effectiveCaptureBackend, GetRenderPolicyLabel());
+                        DirectGpuPreviewActive ? _effectiveCaptureBackend + " direct" : _effectiveCaptureBackend, GetRenderPolicyLabel());
                     var loc = new Point(DpiScale(10), DpiScale(10));
                     var sz = g.MeasureString(info, _statFont);
                     var bgRect = new Rectangle(
@@ -1396,12 +1364,19 @@ namespace Kiritori.Views.LiveCapture
                         // g.DrawString(_overlayText, _overlayFont, txt, rect.X + padding, rect.Y + padding);
                         var inner = Rectangle.Inflate(rect, -padding, -padding);
                         var tflags = TextFormatFlags.NoPadding | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter;
-                        TextRenderer.DrawText(g, _overlayText, _overlayFont, inner, Color.FromArgb(aText, 255, 255, 255), tflags);
+                        if (directOverlay)
+                        {
+                            // GDI TextRenderer writes RGB without preserving
+                            // premultiplied alpha on a transparent bitmap.
+                            using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                                g.DrawString(_overlayText, _overlayFont, txt, inner, format);
+                        }
+                        else TextRenderer.DrawText(g, _overlayText, _overlayFont, inner, Color.FromArgb(aText, 255, 255, 255), tflags);
                     }
                 }
             }
 
-            DrawInlineClose(e.Graphics);
+            DrawInlineClose(g);
 
         }
         private void SetHoverInstant(bool on)
@@ -1603,26 +1578,11 @@ namespace Kiritori.Views.LiveCapture
             get => _maxFps;
             set
             {
-                if (value < 0) value = 0;
-                _maxFps = value;
+                _maxFps = LiveFrameDemand.NormalizePreviewFps(value);
                 UpdateFpsMenuChecks();
-
-                // 間引きの基準時計をリセット
-                _presentWatch.Reset();
-                _presentWatch.Start();
-
-                ApplyEffectiveBackendFps();
+                _previewDeadline.Reset();
+                RestoreBackendFps();
             }
-        }
-
-        private void ResetFpsWindow()
-        {
-            _srcCount = _dispCount = 0;
-            _srcFps = _dispFps = 0;
-            _fpsWindowWatch.Reset();
-            _fpsWindowWatch.Start();
-            _skipCount = 0;
-            _adaptiveSkipStreak = 0;
         }
 
         private static int ComputeFastHash(Bitmap bmp, int step = 8)
@@ -1681,8 +1641,15 @@ namespace Kiritori.Views.LiveCapture
             if (sender is ToolStripMenuItem mi)
             {
                 MaxFps = (int)mi.Tag;
-                if (MaxFps == 0) ShowOverlay("MAX FPS UNLIMITED");
-                else ShowOverlay($"MAX FPS {MaxFps}");
+                // Persist as the default for newly opened previews only.
+                try
+                {
+                    Properties.Settings.Default.LivePreviewMaxFps = MaxFps;
+                    Properties.Settings.Default.Save();
+                }
+                catch (Exception ex) { Log.Warn("Could not save preview FPS: " + ex.Message, "LivePreview"); }
+                if (MaxFps == 0) ShowOverlay(SR.T("Overlay.MaxFpsUnlimited", "MAX FPS UNLIMITED"));
+                else ShowOverlay(SR.F("Overlay.MaxFps", "MAX FPS {0}", MaxFps));
             }
         }
 
@@ -1702,12 +1669,27 @@ namespace Kiritori.Views.LiveCapture
         private void LivePreviewWindow_ApplicationExit(object sender, EventArgs e)
         {
             try { StopRecording(); } catch { }
-            WaitForRecorderStopsOnExit(4000);
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            lock (_frameSync) Interlocked.Exchange(ref _closing, 1);
+            DisposeLiveResources();
+            base.OnFormClosed(e);
+        }
+
+        // Direct disposal (including a preview that failed before Show) bypasses
+        // FormClosed. Both routes must retire global subscriptions and native resources.
+        private void DisposeLiveResources()
+        {
+            lock (_frameSync)
+            {
+                if (Interlocked.Exchange(ref _closing, 1) != 0) return;
+            }
+            // Freeze recording timelines at the close intent, before native
+            // capture or encoder teardown can block. Finalization remains async.
+            try { StopRecording(); } catch { }
+            CloseGifRecording();
+            try { _mp4StartCts?.Cancel(); } catch (ObjectDisposedException) { }
             try { Application.ApplicationExit -= LivePreviewWindow_ApplicationExit; } catch { }
 
             if (_appearanceSettingsChangedHandler != null)
@@ -1743,6 +1725,8 @@ namespace Kiritori.Views.LiveCapture
                 try { ft.Dispose(); } catch { }
             }
 
+            var stats = _frameStatsTimer; _frameStatsTimer = null;
+            if (stats != null) { stats.Stop(); stats.Dispose(); }
             var pt = _perfTimer; _perfTimer = null;
             if (pt != null)
             {
@@ -1766,10 +1750,6 @@ namespace Kiritori.Views.LiveCapture
 
             // ---- Backend / Recording ----
             StopCaptureBackend();
-            CloseGifRecording();
-
-            try { StopRecording(); } catch { }
-            WaitForRecorderStopsOnExit(4000);
 
             // ---- Bitmaps ----
             lock (_frameSync)
@@ -1784,6 +1764,7 @@ namespace Kiritori.Views.LiveCapture
 
             if (_overlayFont != null) { try { _overlayFont.Dispose(); } catch { } _overlayFont = null; }
 
+            _liveMenuText.Clear();
             var cm = _ctx; _ctx = null;
             if (cm != null)
             {
@@ -1798,193 +1779,227 @@ namespace Kiritori.Views.LiveCapture
             DisposePaintCache();
 
             try { _currentProcess.Dispose(); } catch { }
-
-            base.OnFormClosed(e);
         }
 
         // 初回同期キャプチャ
-        private void TrySyncFirstCaptureIntoLatest(Rectangle rLogical)
+        private void TrySyncFirstCaptureIntoLatest()
         {
-            if (rLogical.Width <= 0 || rLogical.Height <= 0) return;
-
-            // var rPhysical = DpiUtil.LogicalToPhysicalAtSource(rLogical);
-            var rPhysical = !SourceRectPhysical.IsEmpty ? SourceRectPhysical
-                                                        : DpiUtil.LogicalToPhysical(rLogical);
-
-            var bmp = new Bitmap(rPhysical.Width, rPhysical.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-            using (var g = Graphics.FromImage(bmp))
+            var physical = PhysicalCaptureRect;
+            if (_selectedSourceIdentity == null || !_selectedSourceIdentity.Matches(physical))
+                throw new CaptureSourceChangedException();
+            Bitmap bmp = new Bitmap(physical.Width, physical.Height, PixelFormat.Format32bppPArgb);
+            try
             {
-                IntPtr desktopWnd = NativeMethods.GetDesktopWindow();
-                IntPtr hdcSrc = NativeMethods.GetWindowDC(desktopWnd);
-                IntPtr hdcDst = g.GetHdc();
-                try
+                bool success = false;
+                using (var g = Graphics.FromImage(bmp))
                 {
-                    NativeMethods.BitBlt(hdcDst, 0, 0, rPhysical.Width, rPhysical.Height,
-                                        hdcSrc, rPhysical.X, rPhysical.Y, NativeMethods.SRCCOPY);
+                    IntPtr desktop = NativeMethods.GetDesktopWindow();
+                    IntPtr source = NativeMethods.GetWindowDC(desktop);
+                    if (source == IntPtr.Zero) return;
+                    try
+                    {
+                        IntPtr target = g.GetHdc();
+                        try
+                        {
+                            success = NativeMethods.BitBlt(target, 0, 0, physical.Width, physical.Height,
+                                source, physical.X, physical.Y, NativeMethods.SRCCOPY);
+                        }
+                        finally { g.ReleaseHdc(target); }
+                    }
+                    finally { NativeMethods.ReleaseDC(desktop, source); }
                 }
-                finally
+                if (!_selectedSourceIdentity.Matches(physical)) throw new CaptureSourceChangedException();
+                if (!success) return;
+                Bitmap old;
+                lock (_frameSync)
                 {
-                    g.ReleaseHdc(hdcDst);
-                    NativeMethods.ReleaseDC(desktopWnd, hdcSrc);
+                    old = _latest;
+                    _latest = bmp;
+                    _lastFrameSize = bmp.Size;
+                    _frameSequence++;
+                    _validatedFrameSequence++;
+                    bmp = null;
                 }
+                old?.Dispose();
+                _firstFrameReady = true;
+                RevealIfReady();
             }
-
-            // Once published, the capture callback can replace and dispose this bitmap.
-            // Keep diagnostic metadata before transferring ownership to _latest.
-            var firstFrameSize = bmp.Size;
-            Bitmap old;
-            lock (_frameSync)
-            {
-                old = _latest;
-                _latest = bmp;
-                _lastFrameSize = firstFrameSize;
-            }
-            if (old != null) old.Dispose();
-
-            // if (this.Opacity < 1.0) this.Opacity = 1.0;
-            // _firstFrameShown = true;
-            _firstFrameReady = true;
-            RevealIfReady();
-            Log.Debug($"FirstCapture: logical={RectStr(rLogical)} physical={RectStr(rPhysical)} bmp={firstFrameSize.Width}x{firstFrameSize.Height}", "LivePreview");
+            finally { bmp?.Dispose(); }
         }
 
-        // private void RealignToKiritori()
-        // {
-        //     WindowAligner.MoveFormToMatchClient(this, CaptureRect, topMost: _miTopMost?.Checked ?? true);
-        //     Invalidate();
-        // }
         private void RealignToKiritori()
         {
-            // ResizeToKeepClient(GetDesiredClient());
-            // WindowAligner.MoveFormToMatchClient(this, CaptureRect, topMost: _miTopMost?.Checked ?? true);
-            // MoveThenResizePhysicalWithLogs("Realign", _miTopMost?.Checked ?? true);
-            ResizeToKeepClient(GetDesiredClientLogical());
-            AlignClientTopLeftPhysical("Realign", _miTopMost?.Checked ?? true);
+            bool topMost = _miTopMost?.Checked ?? true;
+            AlignClientTopLeftPhysical("Realign", topMost);
+            ResizeToKeepClient(GetDesiredClientPhysical());
+            SnapClientSizePhysical(GetDesiredClientPhysical(), "Realign");
+            AlignClientTopLeftPhysical("Realign", topMost);
             Invalidate();
-            ShowOverlay("POSITION RESET");
+            ShowOverlay(SR.T("Overlay.PositionReset", "POSITION RESET"));
         }
+        private readonly Dictionary<ToolStripMenuItem, Func<string>> _liveMenuText = new Dictionary<ToolStripMenuItem, Func<string>>();
+
+        private ToolStripMenuItem LocalizeMenuItem(ToolStripMenuItem item, string resource, string fallback)
+            => LocalizeMenuItem(item, () => SR.T(resource, fallback));
+
+        private ToolStripMenuItem LocalizeMenuItem(ToolStripMenuItem item, Func<string> text)
+        {
+            item.Text = text();
+            _liveMenuText.Add(item, text);
+            return item;
+        }
+
+        private void RefreshLiveMenuTexts()
+        {
+            UiFont.RefreshTree(this);
+            foreach (var pair in _liveMenuText)
+                pair.Key.Text = pair.Value();
+            _miPauseResume.Text = _paused ? SR.T("Menu.Resume", "Resume") : SR.T("Menu.Pause", "Pause");
+            SyncBackendMenuChecks();
+        }
+
         private void BuildContextMenu()
         {
             // _ctx = new ContextMenuStrip();
             _ctx = new ContextMenuStrip { DropShadowEnabled = false };
+            UiFont.Bind(_ctx, 9f);
 
-            _miCapture = new ToolStripMenuItem(SR.T("Menu.Capture", "Capture"));
+            _miCapture = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Capture", "Capture");
             _miCapture.Click += (s, e) => startCapture();
             _miCapture.ShortcutKeys = ((System.Windows.Forms.Keys)(((System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.Shift)
             | System.Windows.Forms.Keys.D5)));
-            _miOCR = new ToolStripMenuItem(SR.T("Menu.OCR", "OCR"));
+            _miOCR = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.OCR", "OCR");
             _miOCR.Click += (s, e) => startOCR();
             _miOCR.ShortcutKeys = ((System.Windows.Forms.Keys)(((System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.Shift)
             | System.Windows.Forms.Keys.D4)));
-            _miLivePreview = new ToolStripMenuItem(SR.T("Menu.LivePreview", "Live Preview"));
+            _miLivePreview = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.LivePreview", "Live Preview");
             _miLivePreview.Click += (s, e) => startLivePreview();
             _miLivePreview.ShortcutKeys = ((System.Windows.Forms.Keys)(((System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.Shift)
             | System.Windows.Forms.Keys.D6)));
 
 
             // ---------- 既存アイテム初期化 ----------
-            _miOriginal = new ToolStripMenuItem(SR.T("Menu.OriginalSize", "Original Size"));
+            _miOriginal = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.OriginalSize", "Original Size");
             _miOriginal.Click += (s, e) => SetZoom(1.0f, false, true);
             _miOriginal.ShortcutKeys = (Keys)HOTS.ZOOM_ORIGIN_MAIN;
 
-            _miZoomOut = new ToolStripMenuItem(SR.T("Menu.ZoomOut", "Zoom Out(-10%)"));
+            _miZoomOut = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.ZoomOut", "Zoom Out(-10%)");
             _miZoomOut.Click += (s, e) => SetZoom(_zoom - 0.10f, false, true);
             _miZoomOut.ShortcutKeys = (Keys)HOTS.ZOOM_OUT;
             _miZoomOut.ShortcutKeyDisplayString = "Ctrl+'-'";
 
-            _miZoomIn = new ToolStripMenuItem(SR.T("Menu.ZoomIn", "Zoom In(+10%)"));
+            _miZoomIn = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.ZoomIn", "Zoom In(+10%)");
             _miZoomIn.Click += (s, e) => SetZoom(_zoom + 0.10f, false, true);
             _miZoomIn.ShortcutKeys = (Keys)HOTS.ZOOM_IN;
             _miZoomIn.ShortcutKeyDisplayString = "Ctrl+'+'";
 
-            _miZoomPct = new ToolStripMenuItem(SR.T("Menu.Zoom", "Zoom(%)"));
+            _miZoomPct = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Zoom", "Zoom(%)");
             foreach (var pct in new[] { 10, 50, 100, 150, 200, 500 })
             {
-                var mi = new ToolStripMenuItem($"Size {pct}%") { Tag = pct };
+                var mi = LocalizeMenuItem(new ToolStripMenuItem { Tag = pct }, () => SR.F("Menu.ZoomPercent", "Size {0}%", pct));
                 mi.Click += (s, e) => SetZoom(((int)((ToolStripMenuItem)s).Tag) / 100f, true, false);
                 _miZoomPct.DropDownItems.Add(mi);
             }
 
-            _miOpacity = new ToolStripMenuItem(SR.T("Menu.Opacity", "Opacity"));
+            _miOpacity = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Opacity", "Opacity");
             foreach (var pct in new[] { 100, 90, 80, 70, 60, 50, 30 })
             {
-                var mi = new ToolStripMenuItem($"Opacity {pct}%") { Tag = pct };
-                mi.Click += (s, e) =>
+                var mi = LocalizeMenuItem(new ToolStripMenuItem { Tag = pct }, () => SR.F("Menu.OpacityPercent", "Opacity {0}%", pct));
+                mi.Click += async (s, e) =>
                 {
                     var p = (int)((ToolStripMenuItem)s).Tag;
-                    this.Opacity = Math.Max(0.05, Math.Min(1.0, p / 100.0));
-                    ShowOverlay($"OPACITY {p}%");
+                    if (p != 100 && _directGpuBackend != null && !await EnsureCpuPreviewAsync("window opacity")) return;
+                    if (IsDisposed || Disposing) return;
+                    if (!SetPrivacyCheckedOpacity(Math.Max(0.05, Math.Min(1.0, p / 100.0)))) return;
+                    ShowOverlay(SR.F("Overlay.Opacity", "OPACITY {0}%", p));
                 };
                 _miOpacity.DropDownItems.Add(mi);
             }
 
-            _miRecording = new ToolStripMenuItem(SR.T("Menu.RecordingMp4", "Recording MP4"))
+            _miRecording = LocalizeMenuItem(new ToolStripMenuItem()
             {
                 CheckOnClick = true
-            };
-            _miRecording.CheckedChanged += (s, e) =>
+            }, "Menu.RecordingMp4", "Recording MP4");
+            _miRecording.CheckedChanged += async (s, e) =>
             {
-                Log.Debug("Recording menu checked changed: " + _miRecording.Checked, "LivePreview");
+                // Hashing and capability probes can take seconds; never freeze the preview UI.
+                Interlocked.Increment(ref _mp4UiGeneration);
+                _mp4StartCts?.Cancel();
                 if (_miRecording.Checked)
                 {
+                    if (_privacyFailure) { _miRecording.Checked = false; return; }
+                    if (Services.Updates.ManagedUpdateGate.Shared.IsActive)
+                    {
+                        _miRecording.Checked = false;
+                        ShowOverlay(SR.T("Update.WorkBlocked", "An application update is in progress. Try again afterwards."));
+                        return;
+                    }
+                    var pending = new CancellationTokenSource();
+                    _mp4StartCts = pending;
                     try
                     {
-                        miStartRecMp4_Click(s, e);
-                        Log.Debug("Recording started", "LivePreview");
-                        ShowOverlay("RECORDING");
-                        _iconBadge.SetState(LiveBadgeState.Recording);
+                        ShowOverlay(SR.T("Overlay.PreparingRecording", "PREPARING REC"));
+                        if (!await TryStartRecordingMp4Async(pending)) return;
+                        if (!CanContinueMp4Start(pending)) return;
+                        ShowOverlay(SR.T("Overlay.Recording", "RECORDING"));
+                        RefreshLiveBadgeState();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (CanContinueMp4Start(pending)) _miRecording.Checked = false;
                     }
                     catch (Exception ex)
                     {
-                        Log.Debug("Failed to start recording: " + ex.Message, "LivePreview");
-                        _miRecording.Checked = false; // 状態を元に戻す
-                        _iconBadge.SetState(LiveBadgeState.Rendering);
+                        Log.Warn("Failed to start recording: " + ex.Message, "LivePreview");
+                        if (CanContinueMp4Start(pending))
+                        {
+                            _miRecording.Checked = false;
+                            ShowOverlay(SR.T("Overlay.RecordingFailed", "REC FAILED"));
+                        }
+                    }
+                    finally
+                    {
+                        if (ReferenceEquals(_mp4StartCts, pending)) _mp4StartCts = null;
+                        pending.Dispose();
                     }
                 }
                 else
                 {
                     try
                     {
-                        miStopRec_Click(s, e);
-                        Log.Debug("Recording stopped", "LivePreview");
-                        ShowOverlay("STOP RECORDING");
-                        _iconBadge.SetState(LiveBadgeState.Rendering);
+                        StopRecording();
+                        ShowOverlay(SR.T("Overlay.RecordingStopped", "STOP RECORDING"));
+                        RefreshLiveBadgeState();
                     }
-                    catch (Exception ex)
-                    {
-                        Log.Debug("Failed to stop recording: " + ex.Message, "LivePreview");
-                        // 停止失敗時は再チェックに戻すかどうかは好みで
-                        _miRecording.Checked = true;
-                        _iconBadge.SetState(LiveBadgeState.Rendering);
-                    }
+                    catch (Exception ex) { Log.Warn("Could not stop recording: " + ex.Message, "LivePreview"); }
                 }
             };
             _miRecording.ShortcutKeys = (Keys)HOTS.RECORD;
 
 
-            _miRecordingGif = new ToolStripMenuItem(SR.T("Menu.RecordingGif", "Recording GIF"))
+            _miRecordingGif = LocalizeMenuItem(new ToolStripMenuItem()
             {
                 CheckOnClick = true
-            };
+            }, "Menu.RecordingGif", "Recording GIF");
             _miRecordingGif.CheckedChanged -= MiRecordingGif_CheckedChanged;
             _miRecordingGif.CheckedChanged += MiRecordingGif_CheckedChanged;
             // _miRecording.ShortcutKeys = (Keys)HOTS.RECORD;
 
-            _miPauseResume = new ToolStripMenuItem(SR.T("Menu.Pause", "Pause"));
+            _miPauseResume = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Pause", "Pause");
             _miPauseResume.Click += (s, e) => TogglePause();
             _miPauseResume.ShortcutKeyDisplayString = "Space";
 
-            var effectsMenu = new ToolStripMenuItem(SR.T("Menu.LiveEffect", "Image effect"));
-            var mosaicStrengthMenu = new ToolStripMenuItem(SR.T("Menu.LiveEffect.MosaicStrength", "Mosaic strength"))
-            { Enabled = false };
+            var effectsMenu = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.LiveEffect", "Image effect");
+            var mosaicStrengthMenu = LocalizeMenuItem(new ToolStripMenuItem()
+            { Enabled = false }, "Menu.LiveEffect.MosaicStrength", "Mosaic strength");
             foreach (var preset in new[] {
                 new { Size = 6, Key = "Weak", Fallback = "Weak" },
                 new { Size = 12, Key = "Medium", Fallback = "Medium" },
                 new { Size = 24, Key = "Strong", Fallback = "Strong" }
             })
             {
-                var item = new ToolStripMenuItem(SR.T("Menu.LiveEffect.MosaicStrength." + preset.Key, preset.Fallback))
-                { Tag = preset.Size, Checked = preset.Size == _mosaicBlockSize };
+                var item = LocalizeMenuItem(new ToolStripMenuItem()
+                { Tag = preset.Size, Checked = preset.Size == _mosaicBlockSize }, "Menu.LiveEffect.MosaicStrength." + preset.Key, preset.Fallback);
                 item.Click += (s, e) =>
                 {
                     lock (_frameSync) _mosaicBlockSize = (int)item.Tag;
@@ -1996,10 +2011,12 @@ namespace Kiritori.Views.LiveCapture
             }
             foreach (LiveFrameEffect effect in Enum.GetValues(typeof(LiveFrameEffect)))
             {
-                var item = new ToolStripMenuItem(SR.T("Menu.LiveEffect." + effect, effect.ToString()))
-                { Tag = effect, Checked = effect == LiveFrameEffect.None };
-                item.Click += (s, e) =>
+                var item = LocalizeMenuItem(new ToolStripMenuItem { Tag = effect, Checked = effect == LiveFrameEffect.None }, "Menu.LiveEffect." + effect, effect.ToString());
+                item.Click += async (s, e) =>
                 {
+                    if ((LiveFrameEffect)item.Tag != LiveFrameEffect.None && _directGpuBackend != null &&
+                        !await EnsureCpuPreviewAsync("image effect")) return;
+                    if (IsDisposed || Disposing) return;
                     lock (_frameSync) _frameEffect = (LiveFrameEffect)item.Tag;
                     foreach (ToolStripItem choice in effectsMenu.DropDownItems)
                         if (choice is ToolStripMenuItem effectItem && effectItem.Tag is LiveFrameEffect)
@@ -2012,30 +2029,30 @@ namespace Kiritori.Views.LiveCapture
             effectsMenu.DropDownItems.Add(new ToolStripSeparator());
             effectsMenu.DropDownItems.Add(mosaicStrengthMenu);
 
-            _miSaveCurrentFrame = new ToolStripMenuItem("Save current frame");
+            _miSaveCurrentFrame = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.SaveCurrentFrame", "Save current frame");
             _miSaveCurrentFrame.Click += (s, e) => SaveCurrentFrame();
 
-            _miOpenPausedFrame = new ToolStripMenuItem("Open current frame as SnapWindow");
+            _miOpenPausedFrame = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.OpenFrameAsSnap", "Open current frame as SnapWindow");
             _miOpenPausedFrame.Click += (s, e) => OpenCurrentFrameAsSnapWindow();
 
-            _miTitlebar = new ToolStripMenuItem(SR.T("Menu.Titlebar", "Show Title bar"));
+            _miTitlebar = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Titlebar", "Show Title bar");
             _miTitlebar.Click += (s, e) => ToggleTitlebar();
             _miTitlebar.Checked = Properties.Settings.Default.LivePreviewShowTitlebar;
             _miTitlebar.ShortcutKeys = (Keys)HOTS.TITLEBAR;
 
-            _miRealign = new ToolStripMenuItem(SR.T("Menu.OriginalLocation", "Move to the initial position"));
+            _miRealign = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.OriginalLocation", "Move to the initial position");
             _miRealign.Click += (s, e) => RealignToKiritori();
             _miRealign.ShortcutKeys = (Keys)HOTS.LOCATE_ORIGIN_MAIN;
 
-            _miTopMost = new ToolStripMenuItem(SR.T("Menu.TopMost", "Keep on top")) { Checked = true, CheckOnClick = true };
+            _miTopMost = LocalizeMenuItem(new ToolStripMenuItem() { Checked = true, CheckOnClick = true }, "Menu.TopMost", "Keep on top");
             _miTopMost.CheckedChanged += (s, e) =>
             {
                 this.TopMost = _miTopMost.Checked;
-                ShowOverlay(_miTopMost.Checked ? "ALWAYS ON TOP" : "TOP MOST: OFF");
+                ShowOverlay(_miTopMost.Checked ? SR.T("Overlay.TopMostOn", "ALWAYS ON TOP") : SR.T("Overlay.TopMostOff", "TOP MOST: OFF"));
             };
             _miTopMost.ShortcutKeys = (Keys)HOTS.FLOAT;
 
-            _miClose = new ToolStripMenuItem(SR.T("Menu.CloseWindow", "Close Window"));
+            _miClose = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.CloseWindow", "Close Window");
             _miClose.Click += (s, e) =>
             {
                 Log.Info("LivePreviewWindow closed by user (menu)", "LivePreview");
@@ -2043,32 +2060,32 @@ namespace Kiritori.Views.LiveCapture
             };
             _miClose.ShortcutKeys = (Keys)HOTS.CLOSE;
 
-            _miPref = new ToolStripMenuItem(SR.T("Menu.Preferences", "Preferences"));
+            _miPref = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Preferences", "Preferences");
             _miPref.Click += (s, e) => ShowPreferences();
             _miPref.ShortcutKeys = (Keys)HOTS.SETTING;
             _miPref.ShortcutKeyDisplayString = "Ctrl+,";
 
-            _miExit = new ToolStripMenuItem(SR.T("Menu.Exit", "Exit Kiritori"));
+            _miExit = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Exit", "Exit Kiritori");
             _miExit.Click += (s, e) => Application.Exit();
 
-            _miHighlight = new ToolStripMenuItem(SR.T("Text.HighlightOnHover", "Highlight on Hover"))
+            _miHighlight = LocalizeMenuItem(new ToolStripMenuItem()
             {
                 Checked = _hoverEnabled,
                 CheckOnClick = true
-            };
+            }, "Text.HighlightOnHover", "Highlight on Hover");
             _miHighlight.CheckedChanged += (s, e) =>
             {
                 _hoverEnabled = _miHighlight.Checked;
-                ShowOverlay(this._hoverEnabled ? "HOVER HIGHLIGHT: ON" : "HOVER HIGHLIGHT: OFF");
+                ShowOverlay(this._hoverEnabled ? SR.T("Overlay.HoverOn", "HOVER HIGHLIGHT: ON") : SR.T("Overlay.HoverOff", "HOVER HIGHLIGHT: OFF"));
             };
             _miHighlight.ShortcutKeys = (Keys)HOTS.HOVER;
 
             // DropShadow（タブなしのみ）
-            _miShadow = new ToolStripMenuItem(SR.T("Menu.DropShadow", "Drop shadow (tabless)"))
+            _miShadow = LocalizeMenuItem(new ToolStripMenuItem()
             {
                 Checked = _shadowTabless,
                 CheckOnClick = true
-            };
+            }, "Menu.DropShadow", "Drop shadow (tabless)");
             _miShadow.CheckedChanged += (s, e) =>
             {
                 _shadowTabless = _miShadow.Checked;
@@ -2076,71 +2093,63 @@ namespace Kiritori.Views.LiveCapture
                 {
                     ApplyTablessShadow(_shadowTabless);
                     ForceRefreshNonClient();
-                    ShowOverlay(_shadowTabless ? "DROP SHADOW ENABLED" : "DROP SHADOW DISABLED");
+                    ShowOverlay(_shadowTabless ? SR.T("Overlay.ShadowOn", "DROP SHADOW ENABLED") : SR.T("Overlay.ShadowOff", "DROP SHADOW DISABLED"));
                 }
             };
             _miShadow.ShortcutKeys = (Keys)HOTS.SHADOW;
 
             // プライバシー描画設定
-            _miPrivacy = new ToolStripMenuItem(SR.T("Menu.Privacy", "Hide from screen capture"))
+            _miPrivacy = LocalizeMenuItem(new ToolStripMenuItem()
             {
                 CheckOnClick = false,
-                Checked = Properties.Settings.Default.LivePreviewPrivacyMode,
-                ToolTipText = SR.T("Desc.HideFromCapture", "When ON (recommended), this window will not appear in screen sharing/recording apps (Zoom/OBS/etc.).")
-            };
-            // _miPrivacy.CheckedChanged += (s, e) =>
-            // {
-            //     // ユーザ操作で切り替え
-            //     bool wantExclude = _miPrivacy.Checked;
-            //     if (!ApplyCaptureExclusion(wantExclude))
-            //     {
-            //         _miPrivacy.Checked = !wantExclude;
-            //         Log.Warn("Failed to toggle capture exclusion (unsupported OS or API error).", "LivePreview");
-            //     }
-            // };
+                CheckState = CheckState.Indeterminate,
+                ToolTipText = SR.T("Desc.HideFromCapture", "Requests Windows screen-capture exclusion. Not guaranteed for every capture method.")
+            }, "Menu.Privacy", "Hide from screen capture");
             _miPrivacy.Click += (s, e) =>
             {
-                // 現在の状態から反転させたい
-                bool wantExclude = !_miPrivacy.Checked;
-
-                // OS 非対応なら何もしない（必要ならメッセージ表示）
-                if (!SupportsExcludeFromCapture())
+                bool wantExclude = ReadPrivacyState() != CaptureExclusionState.Excluded;
+                _tempExcludeUntilFirstFrame = false;
+                if (!ApplyCaptureExclusion(wantExclude))
+                {
+                    if (wantExclude || _privacyRequired &&
+                        _privacyState != CaptureExclusionState.Excluded)
+                    {
+                        if (wantExclude)
+                        {
+                            _privacyRequired = true;
+                            Properties.Settings.Default.LivePreviewPrivacyMode = true;
+                            try { Properties.Settings.Default.Save(); } catch { NotifyPrivacyChangeFailed(); }
+                        }
+                        FailPrivacyClosed();
+                    }
+                    else
+                        NotifyPrivacyChangeFailed();
                     return;
-                Log.Debug("Toggling capture exclusion: " + (wantExclude ? "ON" : "OFF"), "LivePreview");
-                if (ApplyCaptureExclusion(wantExclude))
-                {
-                    // 適用成功時のみ UI と Settings を更新
-                    _miPrivacy.Checked = wantExclude;
-                    Properties.Settings.Default.LivePreviewPrivacyMode = wantExclude;
-                    try { Properties.Settings.Default.Save(); } catch { /* no-op */ }
-                    if (_backend is GdiCaptureBackend gdi)
-                        gdi.ExcludeWindow = wantExclude ? this.Handle : IntPtr.Zero;
                 }
-                else
-                {
-                    // 失敗時は何も変えない（Checked を触らない）→ ループしない
-                    // Logger.Warn("Failed to toggle capture exclusion.");
-                }
+                var settings = Properties.Settings.Default;
+                _privacyRequired = wantExclude;
+                settings.LivePreviewPrivacyMode = wantExclude;
+                try { settings.Save(); }
+                catch { NotifyPrivacyChangeFailed(); }
             };
 
             // FPS/Stats
-            _miFpsRoot = new ToolStripMenuItem(SR.T("Menu.MaxFPS", "MAX FPS")) { Tag = "fps-root" };
+            _miFpsRoot = LocalizeMenuItem(new ToolStripMenuItem() { Tag = "fps-root" }, "Menu.MaxFPS", "MAX FPS");
             _miFpsItems = new ToolStripMenuItem[_fpsChoices.Length];
             for (int i = 0; i < _fpsChoices.Length; i++)
             {
                 int fps = _fpsChoices[i];
-                string text = (fps == 0) ? SR.T("Menu.FPS.Unlimited", "Unlimited") : (fps.ToString() + " fps");
-                var mi = new ToolStripMenuItem(text) { Tag = fps };
+                var mi = LocalizeMenuItem(new ToolStripMenuItem { Tag = fps }, () => fps == 0 ? SR.T("Menu.FPS.Unlimited", "Unlimited") : (fps.ToString() + " fps"));
                 mi.Click += OnFpsMenuClick;
                 _miFpsItems[i] = mi;
                 _miFpsRoot.DropDownItems.Add(mi);
             }
             try { _showStats = Properties.Settings.Default.LivePreviewShowStats; } catch { }
-            _miShowStats = new ToolStripMenuItem(SR.T("Menu.ShowStats", "Show Stats (FPS/CPU/MEM)"))
+            _miShowStats = LocalizeMenuItem(new ToolStripMenuItem()
             {
                 Checked = _showStats,
                 CheckOnClick = true
-            };
+            }, "Menu.ShowStats", "Show Stats (FPS/CPU/MEM)");
             _miShowStats.CheckedChanged += (s, e) =>
             {
                 _showStats = _miShowStats.Checked;
@@ -2158,21 +2167,21 @@ namespace Kiritori.Views.LiveCapture
                     {
                         try { _perfTimer.Change(1000, 1000); } catch { }
                     }
-                    ShowOverlay("STATS ON");
+                    ShowOverlay(SR.T("Overlay.StatsOn", "STATS ON"));
                 }
                 else
                 {
                     try { _perfTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
-                    ShowOverlay("STATS OFF");
+                    ShowOverlay(SR.T("Overlay.StatsOff", "STATS OFF"));
                 }
                 Invalidate();
             };
             _miShowStats.ShortcutKeys = (Keys)HOTS.INFO;
 
-            _miBackendRoot = new ToolStripMenuItem(SR.T("Menu.CaptureBackend", "Capture backend"));
-            _miBackendAuto = new ToolStripMenuItem(SR.T("Menu.CaptureBackend.Auto", "Auto (recommended)"));
-            _miBackendGpu = new ToolStripMenuItem(SR.T("Menu.CaptureBackend.Gpu", "GPU (Windows Graphics Capture)"));
-            _miBackendGdi = new ToolStripMenuItem(SR.T("Menu.CaptureBackend.Gdi", "GDI compatibility mode"));
+            _miBackendRoot = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.CaptureBackend", "Capture backend");
+            _miBackendAuto = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.CaptureBackend.Auto", "Auto (recommended)");
+            _miBackendGpu = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.CaptureBackend.Gpu", "GPU (Windows Graphics Capture)");
+            _miBackendGdi = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.CaptureBackend.Gdi", "GDI compatibility mode");
             _miBackendAuto.Click += (s, e) => RestartCaptureBackend(LiveCaptureBackendMode.Auto);
             _miBackendGpu.Click += (s, e) => RestartCaptureBackend(LiveCaptureBackendMode.WindowsGraphicsCapture);
             _miBackendGdi.Click += (s, e) => RestartCaptureBackend(LiveCaptureBackendMode.Gdi);
@@ -2183,11 +2192,11 @@ namespace Kiritori.Views.LiveCapture
             });
             SyncBackendMenuChecks();
 
-            _miPolicyRoot = new ToolStripMenuItem(SR.T("Menu.Rendering", "Rendering"));
-            _miPolicyAlways = new ToolStripMenuItem(SR.T("Menu.AlwaysDraw", "Always draw")) { CheckOnClick = true };
-            _miPolicyHash = new ToolStripMenuItem(SR.T("Menu.SkipByHash", "Skip by hash")) { CheckOnClick = true };
-            _miPolicyLowCopy = new ToolStripMenuItem("Low-copy GDI (experimental)") { CheckOnClick = true };
-            _miPolicyAdaptive = new ToolStripMenuItem("Adaptive hash throttle (experimental)") { CheckOnClick = true };
+            _miPolicyRoot = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Rendering", "Rendering");
+            _miPolicyAlways = LocalizeMenuItem(new ToolStripMenuItem() { CheckOnClick = true }, "Menu.AlwaysDraw", "Always draw");
+            _miPolicyHash = LocalizeMenuItem(new ToolStripMenuItem() { CheckOnClick = true }, "Menu.SkipByHash", "Skip by hash");
+            _miPolicyLowCopy = LocalizeMenuItem(new ToolStripMenuItem() { CheckOnClick = true }, "Menu.RenderLowCopy", "Low-copy GDI (experimental)");
+            _miPolicyAdaptive = LocalizeMenuItem(new ToolStripMenuItem() { CheckOnClick = true }, "Menu.RenderAdaptive", "Adaptive hash throttle (experimental)");
             void SyncPolicyChecks()
             {
                 if (_policy == RenderPolicy.AlwaysDraw)
@@ -2196,7 +2205,7 @@ namespace Kiritori.Views.LiveCapture
                     _miPolicyHash.Checked = false;
                     _miPolicyLowCopy.Checked = false;
                     _miPolicyAdaptive.Checked = false;
-                    ShowOverlay("RENDERING: ALWAYS DRAW");
+                    ShowOverlay(SR.T("Overlay.RenderAlways", "RENDERING: ALWAYS DRAW"));
                 }
                 else if (_policy == RenderPolicy.HashSkip)
                 {
@@ -2204,7 +2213,7 @@ namespace Kiritori.Views.LiveCapture
                     _miPolicyHash.Checked = true;
                     _miPolicyLowCopy.Checked = false;
                     _miPolicyAdaptive.Checked = false;
-                    ShowOverlay("RENDERING: HASH-SKIP");
+                    ShowOverlay(SR.T("Overlay.RenderHash", "RENDERING: HASH-SKIP"));
                 }
                 else if (_policy == RenderPolicy.LowCopyGdi)
                 {
@@ -2212,7 +2221,7 @@ namespace Kiritori.Views.LiveCapture
                     _miPolicyHash.Checked = false;
                     _miPolicyLowCopy.Checked = true;
                     _miPolicyAdaptive.Checked = false;
-                    ShowOverlay("RENDERING: LOW-COPY GDI");
+                    ShowOverlay(SR.T("Overlay.RenderLowCopy", "RENDERING: LOW-COPY GDI"));
                 }
                 else if (_policy == RenderPolicy.AdaptiveHashThrottle)
                 {
@@ -2220,7 +2229,7 @@ namespace Kiritori.Views.LiveCapture
                     _miPolicyHash.Checked = false;
                     _miPolicyLowCopy.Checked = false;
                     _miPolicyAdaptive.Checked = true;
-                    ShowOverlay("RENDERING: ADAPTIVE HASH");
+                    ShowOverlay(SR.T("Overlay.RenderAdaptive", "RENDERING: ADAPTIVE HASH"));
                 }
                 else
                 {
@@ -2228,7 +2237,7 @@ namespace Kiritori.Views.LiveCapture
                     _miPolicyHash.Checked = false;
                     _miPolicyLowCopy.Checked = false;
                     _miPolicyAdaptive.Checked = false;
-                    ShowOverlay("RENDERING: ALWAYS DRAW");
+                    ShowOverlay(SR.T("Overlay.RenderAlways", "RENDERING: ALWAYS DRAW"));
                 }
                 ApplyBackendFrameOwnershipMode();
                 RestoreBackendFps();
@@ -2280,23 +2289,19 @@ namespace Kiritori.Views.LiveCapture
             SyncPolicyChecks();
 
             // ---------- サブメニュー（SnapWindow 構成に寄せる） ----------
-            var miRecording = new ToolStripMenuItem(SR.T("Menu.Recording", "Recording"));
+            var miRecording = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Recording", "Recording");
             miRecording.DropDownItems.AddRange(new ToolStripItem[] {
                 _miRecording,
                 _miRecordingGif,
             });
-            var miNewCapture = new ToolStripMenuItem(SR.T("Menu.NewCapture", "New Capture"));
+            var miNewCapture = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.NewCapture", "New Capture");
             miNewCapture.DropDownItems.AddRange(new ToolStripItem[] {
                 _miCapture,
                 _miOCR,
                 _miLivePreview,
             });
-            var miFile = new ToolStripMenuItem(SR.T("Menu.File", "File"));   // いまは LivePreview 既存機能なし。将来 Save/Copy Frame 等をここに
-            miFile.Enabled = false;
-            var miEdit = new ToolStripMenuItem(SR.T("Menu.Edit", "Edit"));   // 予備（将来の編集系コマンド用）
-            miEdit.Enabled = false;
 
-            var miView = new ToolStripMenuItem(SR.T("Menu.View", "View"));
+            var miView = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.View", "View");
             miView.DropDownItems.AddRange(new ToolStripItem[] {
                 _miOriginal,
                 _miZoomOut,
@@ -2308,7 +2313,7 @@ namespace Kiritori.Views.LiveCapture
                 _miShowStats,
             });
 
-            var miWindow = new ToolStripMenuItem(SR.T("Menu.Window", "Window"));
+            var miWindow = LocalizeMenuItem(new ToolStripMenuItem(), "Menu.Window", "Window");
             miWindow.DropDownItems.AddRange(new ToolStripItem[] {
                 _miTitlebar,
                 _miTopMost,
@@ -2334,8 +2339,6 @@ namespace Kiritori.Views.LiveCapture
                 new ToolStripSeparator(),
                 miNewCapture,
                 new ToolStripSeparator(),
-                // miFile,
-                // miEdit,
                 miView,
                 miWindow,
                 new ToolStripSeparator(),
@@ -2347,9 +2350,20 @@ namespace Kiritori.Views.LiveCapture
             UpdateShadowMenuState();
             UpdateFpsMenuChecks();
             // ApplyCaptureExclusion(_miPrivacy.Checked);
+            _ctx.Opening += (s, e) =>
+            {
+                RefreshLiveMenuTexts();
+                RefreshPrivacyMenuState();
+                if (_privacyFailure || _privacyRequired &&
+                    _privacyState != CaptureExclusionState.Excluded && !ApplyCaptureExclusion(true))
+                {
+                    e.Cancel = true;
+                    FailPrivacyClosed();
+                }
+            };
             _ctx.Opened += (s, e) =>
             {
-                if (Properties.Settings.Default.LivePreviewPrivacyMode)
+                if (_privacyRequired)
                 {
                     if (_ctx != null && _ctx.Handle != IntPtr.Zero)
                         TryExcludeFromCapture(_ctx.Handle);
@@ -2377,72 +2391,112 @@ namespace Kiritori.Views.LiveCapture
             MarkDropDownExclusion(_miFpsRoot);
             DisableShadowsRecursive(_ctx.Items);
         }
-        private void TryAutoStopGifIfCapReached()
+        private bool _gifAutoStopPosted;
+        private bool _gifFinalizationActive; // guarded by _gifSync
+        private int _gifUiGeneration;
+        private void TryAutoStopGifIfCapReached(BlockingCollection<(Bitmap bmp, int deltaCs)> queue)
         {
-            if (Interlocked.CompareExchange(ref _closing, 0, 0) != 0 || !IsHandleCreated) return;
-            if (_miRecordingGif != null && _miRecordingGif.Checked)
-                BeginInvoke((Action)(() => _miRecordingGif.Checked = false));
+            if (Volatile.Read(ref _closing) != 0 || !IsHandleCreated) return;
+            lock (_gifSync)
+            {
+                if (!ReferenceEquals(queue, _gifQueue) || _gifAutoStopPosted) return;
+                _gifAutoStopPosted = true;
+            }
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    lock (_gifSync)
+                        if (!ReferenceEquals(queue, _gifQueue)) return;
+                    if (_miRecordingGif?.Checked == true) _miRecordingGif.Checked = false;
+                }));
+            }
+            catch (InvalidOperationException) { /* closing */ }
         }
 
-        private void MiRecordingGif_CheckedChanged(object sender, EventArgs e)
+        private void CancelPendingGifStart()
+        {
+            var request = _gifStartCts;
+            if (request != null)
+                try { request.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        private bool CanStartGif(CancellationTokenSource request)
+            => !Services.Updates.ManagedUpdateGate.Shared.IsActive && !_privacyFailure && !_sourceChanged && !IsDisposed && !Disposing && Volatile.Read(ref _closing) == 0 &&
+                ReferenceEquals(_gifStartCts, request) && !request.IsCancellationRequested;
+
+        private async void MiRecordingGif_CheckedChanged(object sender, EventArgs e)
         {
             if (_suppressGifCheckedChanged) return;
-
             if (_miRecordingGif.Checked)
             {
-                // いったんOFFに戻して、UIが閉じてから開始する
                 _suppressGifCheckedChanged = true;
                 _miRecordingGif.Checked = false;
                 _suppressGifCheckedChanged = false;
-
+                if (_privacyFailure || _sourceChanged || Disposing || IsDisposed || Volatile.Read(ref _closing) != 0) return;
+                if (Services.Updates.ManagedUpdateGate.Shared.IsActive)
+                {
+                    ShowOverlay(SR.T("Update.WorkBlocked", "An application update is in progress. Try again afterwards."));
+                    return;
+                }
+                if (_gifStartCts != null)
+                {
+                    CancelPendingGifStart();
+                    return;
+                }
                 if (IsGifStopInProgress())
                 {
-                    ShowOverlay("SAVING GIF");
+                    ShowOverlay(SR.T("Overlay.SavingGif", "SAVING GIF"));
                     return;
                 }
 
-                // 開始時の注意メッセージ（ここで表示、録画はまだ始めない）
-                ShowGifStartNoticeIfNeeded();
-
-                // メニューが閉じた後、少し待ってから開始（UI映り込み防止）
-                BeginInvoke((Action)(() =>
+                var request = new CancellationTokenSource();
+                _gifStartCts = request;
+                try
                 {
-                    var t = new System.Windows.Forms.Timer { Interval = GIF_UI_GUARD_MS };
-                    t.Tick += (s2, _e2) =>
+                    ShowGifStartNoticeIfNeeded();
+                    // Let the context menu/dialog disappear before sampling.
+                    await Task.Delay(GIF_UI_GUARD_MS, request.Token);
+                    if (!CanStartGif(request)) return;
+                    if (!await PrepareRecordingFrameAsync(request.Token))
                     {
-                        t.Stop(); t.Dispose();
-
-                        // 開始直後の数百msはフレームを無視させる（保険）
-                        _gifIgnoreUntilTick = Environment.TickCount + GIF_UI_GUARD_MS;
-
-                        try
-                        {
-                            if (!StartGifRecord())               // ← 実際の開始（既存の初期化）
-                            {
-                                ShowOverlay("SAVING GIF");
-                                return;
-                            }
-                            _suppressGifCheckedChanged = true;   // チェックをON表示にするがイベントは抑制
-                            _miRecordingGif.Checked = true;
-                            _iconBadge?.SetState(LiveBadgeState.Recording);
-                        }
-                        finally
-                        {
-                            _suppressGifCheckedChanged = false;
-                        }
-                    };
-                    t.Start();
-                }));
+                        if (CanStartGif(request))
+                            ShowOverlay(SR.T("Overlay.RecordingNoCurrentFrame", "No current capture frame. Try again."));
+                        return;
+                    }
+                    if (!CanStartGif(request)) return;
+                    _gifIgnoreUntilTick = 0;
+                    if (!StartGifRecord())
+                    {
+                        if (CanStartGif(request)) ShowOverlay(SR.T("Overlay.GifSaveFailed", "GIF SAVE FAILED"));
+                        return;
+                    }
+                    _suppressGifCheckedChanged = true;
+                    _miRecordingGif.Checked = true;
+                    RefreshLiveBadgeState();
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    Log.Warn("Failed to start GIF recording: " + ex.Message, "LivePreview");
+                    if (CanStartGif(request)) ShowOverlay(SR.T("Overlay.GifSaveFailed", "GIF SAVE FAILED"));
+                }
+                finally
+                {
+                    _suppressGifCheckedChanged = false;
+                    if (ReferenceEquals(_gifStartCts, request)) _gifStartCts = null;
+                    request.Dispose();
+                }
             }
             else
             {
-                // 停止側（再入防止ゲート付きの既存ロジックをそのまま）
+                CancelPendingGifStart();
                 if (Interlocked.Exchange(ref _gifStopGate, 1) != 0) return;
                 try
                 {
                     _gifLimitTimer?.Stop(); _gifLimitTimer?.Dispose(); _gifLimitTimer = null;
                     StopGifRecordAndSave(null);
-                    _iconBadge?.SetState(LiveBadgeState.Rendering);
+                    RefreshLiveBadgeState();
                 }
                 catch (Exception ex)
                 {
@@ -2451,7 +2505,6 @@ namespace Kiritori.Views.LiveCapture
                 }
             }
         }
-
 
         protected override void OnActivated(EventArgs e)
         {
@@ -2491,62 +2544,33 @@ namespace Kiritori.Views.LiveCapture
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            if (_privacyFailure) return;
 
             // 1フレーム後に“確定した”Insetsで再調整
             BeginInvoke((Action)(() =>
             {
-                var wantClient = GetDesiredClientLogical();
-                SnapClientSizeLogical(wantClient, "OnShown");
+                if (_privacyFailure || IsDisposed || Disposing) return;
+                var wantClient = GetDesiredClientPhysical();
+                SnapClientTopLeftToPhysical(PhysicalCaptureRect.Location, "OnShown");
+                SnapClientSizePhysical(wantClient, "OnShown");
                 // 位置も最終確認（既存の位置スナップを併用）
-                var wantPhys = !SourceRectPhysical.IsEmpty ? SourceRectPhysical : DpiUtil.LogicalToPhysical(CaptureRect);
+                var wantPhys = PhysicalCaptureRect;
                 SnapClientTopLeftToPhysical(new Point(wantPhys.X, wantPhys.Y), "OnShown");
             }));
             _shownOnce = true;
+            UpdatePreviewActivity();
             RevealIfReady();
         }
         private void SnapClientTopLeftToPhysical(Point wantPhysTL, string tag)
         {
-            const int MAX_ITERS = 4; // だいたい1～2回で一致します
-            for (int i = 0; i < MAX_ITERS; i++)
-            {
-                var cur = GetClientTopLeftOnScreen(); // 物理px
-                int dx = wantPhysTL.X - cur.X;
-                int dy = wantPhysTL.Y - cur.Y;
-
-                Log.Debug($"{tag}: Snap#{i} cur=({cur.X},{cur.Y}) -> delta=({dx},{dy})", "LivePreview");
-                if (dx == 0 && dy == 0) break;
-
-                SetWindowPos(this.Handle, IntPtr.Zero, this.Left + dx, this.Top + dy,
-                    0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            }
+            WindowAligner.AlignClientTopLeftPhysical(this, wantPhysTL);
+            var cur = GetClientTopLeftOnScreen();
+            Log.Debug($"{tag}: clientTL=({cur.X},{cur.Y}) target=({wantPhysTL.X},{wantPhysTL.Y})", "LivePreview");
         }
         private void ToggleRecord()
         {
             if (_miRecording == null) return;
             _miRecording.Checked = !_miRecording.Checked;
-        }
-        private void miStartRecMp4_Click(object sender, EventArgs e)
-        {
-            var rPhys = DpiUtil.LogicalToPhysical(CaptureRect);
-            int w = rPhys.Width;
-            int h = rPhys.Height;
-            int fps = MaxFps;
-
-            w = w & ~1;
-            h = h & ~1;
-
-            // var outPath = Path.Combine(Path.GetTempPath(), "Kiritori",
-            //                 $"Kiritori_{DateTime.Now:yyyyMMdd_HHmmss}.mp4");
-            string outPath = ResolveLivePreviewSavePath(".mp4");
-
-            StartRecordingMp4(outPath, w, h, fps);
-            // ShowOverlay($"REC ● {w}x{h} {fps}fps");
-        }
-
-        private void miStopRec_Click(object sender, EventArgs e)
-        {
-            StopRecording();
-            // ShowOverlay("REC ■ Stopped");
         }
         private void ShowPreferences()
         {
@@ -2587,44 +2611,80 @@ namespace Kiritori.Views.LiveCapture
             if (Math.Abs(_zoom - z) < 0.0001f && !force) return;
             _zoom = z;
 
-            // WindowAligner.ResizeFormClientKeepTopLeft(
-            //     this,
-            //     newClient,
-            //     topMost: _miTopMost?.Checked ?? this.TopMost
-            // );
             // タイトルバー/枠を含めた DPI 正確なサイズに調整（左上は維持）
-            ResizeToKeepClient(GetDesiredClientLogical());
+            var priorClient = ClientSize;
+            ResizeToKeepClientForZoom(GetDesiredClientPhysical());
             // TopMost は必要なら維持
-            this.TopMost = _miTopMost?.Checked ?? this.TopMost;
-            _lastPresentedClientSize = Size.Empty;
-            Invalidate();
-            ShowOverlay($"ZOOM {(_zoom * 100):F0}%");
+            bool topMost = _miTopMost?.Checked ?? this.TopMost;
+            if (this.TopMost != topMost) this.TopMost = topMost;
+            if (ClientSize != priorClient)
+            {
+                _lastPresentedClientSize = Size.Empty;
+                Invalidate();
+            }
+            ShowOverlay(SR.F("Overlay.Zoom", "ZOOM {0}%", (_zoom * 100).ToString("F0", System.Globalization.CultureInfo.CurrentUICulture)));
         }
+        private bool IsRecordingActive()
+        {
+            bool gifRecording;
+            lock (_gifSync) gifRecording = _gifQueue != null && !_gifQueue.IsAddingCompleted;
+            return Interlocked.CompareExchange(ref _rec, null, null) != null || gifRecording;
+        }
+
+        private void RefreshLiveBadgeState()
+        {
+            ApplyEffectiveBackendFps();
+            if (_iconBadge == null) return;
+            _iconBadge.SetState(_sourceChanged ? LiveBadgeState.Stopped
+                : IsRecordingActive() ? LiveBadgeState.Recording
+                : _paused ? LiveBadgeState.Paused : LiveBadgeState.Rendering);
+        }
+
         private void TogglePause()
         {
+            if (_sourceChanged) return;
             _paused = !_paused;
             _miPauseResume.Text = _paused ? SR.T("Menu.Resume", "Resume") : SR.T("Menu.Pause", "Pause");
-            _iconBadge?.SetState(_paused ? LiveBadgeState.Paused : LiveBadgeState.Rendering);
-            ApplyEffectiveBackendFps();
-
-            if (!_paused) Invalidate();
+            UpdatePreviewActivity();
+            RefreshLiveBadgeState();
+            Invalidate();
             Invalidate(GetHudInvalidateRect());
-            ShowOverlay(_paused ? "PAUSED" : "RESUMED");
+            ShowOverlay(_paused
+                ? IsRecordingActive() ? SR.T("Overlay.PreviewPausedRecording", "PREVIEW PAUSED · RECORDING")
+                    : SR.T("Overlay.Paused", "PAUSED")
+                : SR.T("Overlay.Resumed", "RESUMED"));
             Log.Debug($"TogglePause: paused={_paused}", "LivePreview");
         }
 
-        private void OpenCurrentFrameAsSnapWindow()
+        private bool TryBeginFrameWork(out IDisposable reservation)
+        {
+            if (!Services.Updates.ManagedUpdateGate.Shared.TryReserveWork(out reservation))
+            {
+                ShowOverlay(SR.T("Update.WorkBlocked", "An application update is in progress. Try again afterwards."));
+                return false;
+            }
+            return true;
+        }
+
+        private async void OpenCurrentFrameAsSnapWindow()
+        {
+            if (!TryBeginFrameWork(out var reservation)) return;
+            using (reservation) await OpenCurrentFrameAsSnapWindowCoreAsync();
+        }
+
+        private async Task OpenCurrentFrameAsSnapWindowCoreAsync()
         {
             if (MainApp == null)
             {
-                ShowOverlay("NO MAIN WINDOW");
+                ShowOverlay(SR.T("Overlay.NoMainWindow", "NO MAIN WINDOW"));
                 return;
             }
 
-            var frame = CloneCurrentFrame();
+            var frame = _directGpuBackend == null ? CloneCurrentFrame() : await AcquireOutputFrameAsync();
+            if (IsDisposed || Disposing) { frame?.Dispose(); return; }
             if (frame == null)
             {
-                ShowOverlay("NO FRAME");
+                ShowOverlay(SR.T("Overlay.NoFrame", "NO FRAME"));
                 return;
             }
 
@@ -2637,13 +2697,13 @@ namespace Kiritori.Views.LiveCapture
                 var crop = new Rectangle(0, 0, frame.Width, frame.Height);
                 var desired = PointToScreen(Point.Empty);
                 sw.CaptureFromBitmap(frame, crop, desired, LoadMethod.Capture);
-                ShowOverlay(_paused ? "PAUSED FRAME OPENED" : "FRAME OPENED");
+                ShowOverlay(_paused ? SR.T("Overlay.PausedFrameOpened", "PAUSED FRAME OPENED") : SR.T("Overlay.FrameOpened", "FRAME OPENED"));
                 Log.Info("Opened live preview frame as SnapWindow", "LivePreview");
             }
             catch (Exception ex)
             {
                 Log.Debug("OpenCurrentFrameAsSnapWindow failed: " + ex.Message, "LivePreview");
-                ShowOverlay("OPEN FRAME FAILED");
+                ShowOverlay(SR.T("Overlay.OpenFrameFailed", "OPEN FRAME FAILED"));
             }
             finally
             {
@@ -2651,12 +2711,19 @@ namespace Kiritori.Views.LiveCapture
             }
         }
 
-        private void SaveCurrentFrame()
+        private async void SaveCurrentFrame()
         {
-            var frame = CloneCurrentFrame();
+            if (!TryBeginFrameWork(out var reservation)) return;
+            using (reservation) await SaveCurrentFrameCoreAsync();
+        }
+
+        private async Task SaveCurrentFrameCoreAsync()
+        {
+            var frame = _directGpuBackend == null ? CloneCurrentFrame() : await AcquireOutputFrameAsync();
+            if (IsDisposed || Disposing) { frame?.Dispose(); return; }
             if (frame == null)
             {
-                ShowOverlay("NO FRAME");
+                ShowOverlay(SR.T("Overlay.NoFrame", "NO FRAME"));
                 return;
             }
 
@@ -2664,13 +2731,13 @@ namespace Kiritori.Views.LiveCapture
             {
                 var path = ResolveLivePreviewSavePath(".png");
                 frame.Save(path, ImageFormat.Png);
-                ShowOverlay("FRAME SAVED");
+                ShowOverlay(SR.T("Overlay.FrameSaved", "FRAME SAVED"));
                 Log.Info("Live preview frame saved: " + path, "LivePreview");
             }
             catch (Exception ex)
             {
                 Log.Debug("SaveCurrentFrame failed: " + ex.Message, "LivePreview");
-                ShowOverlay("SAVE FRAME FAILED");
+                ShowOverlay(SR.T("Overlay.SaveFrameFailed", "SAVE FRAME FAILED"));
             }
             finally
             {
@@ -2680,6 +2747,9 @@ namespace Kiritori.Views.LiveCapture
 
         private Bitmap CloneCurrentFrame()
         {
+            // A live GPU path only retains a startup CPU image. Never
+            // expose it as the current displayed snapshot.
+            if (_directGpuBackend != null) return null;
             lock (_frameSync)
             {
                 var displayed = GetDisplayedFrameLocked();
@@ -2712,8 +2782,10 @@ namespace Kiritori.Views.LiveCapture
             Invalidate();
         }
 
-        private void ToggleTitlebar()
+        private async void ToggleTitlebar()
         {
+            if (_directGpuBackend != null && !await EnsureCpuPreviewAsync("titlebar change")) return;
+            if (IsDisposed || Disposing) return;
             var clientRect = new RECT();
             GetClientRect(this.Handle, out clientRect);
             var desiredClient = new Size(clientRect.Right - clientRect.Left, clientRect.Bottom - clientRect.Top);
@@ -2722,11 +2794,13 @@ namespace Kiritori.Views.LiveCapture
 
             if (_miTitlebar.Checked) HideCaptionBarTemporarily();
             else RestoreCaptionBar();
+            if (_privacyFailure) return;
             _miTitlebar.Checked = !_miTitlebar.Checked;
 
             Action apply = () =>
             {
                 ForceRefreshNonClient();
+                if (_privacyFailure) return;
                 ResizeToKeepClient(desiredClient);
 
                 var newInsets = GetNcInsets();
@@ -2761,16 +2835,7 @@ namespace Kiritori.Views.LiveCapture
             Properties.Settings.Default.LivePreviewShowTitlebar = _miTitlebar.Checked;
             try { Properties.Settings.Default.Save(); }
             catch (Exception ex) { Log.Warn("Failed to save live preview title bar setting: " + ex.Message, "LivePreview"); }
-            ShowOverlay(_captionHidden ? "TITLE BAR HIDDEN" : "TITLE BAR SHOWN");
-        }
-        private Size GetDesiredClientPhysical()
-        {
-            // CaptureRect は論理px。ソース側モニタDPIで物理pxへ。
-            var rPhys = DpiUtil.LogicalToPhysicalAtSource(CaptureRect);
-            int w = (int)Math.Round(rPhys.Width * _zoom);
-            int h = (int)Math.Round(rPhys.Height * _zoom);
-            Log.Debug($"DesiredClient: logical={CaptureRect.Width}x{CaptureRect.Height} -> physical={w}x{h} (zoom={_zoom:F2})", "LivePreview");
-            return new Size(w, h);
+            ShowOverlay(_captionHidden ? SR.T("Overlay.TitleBarHidden", "TITLE BAR HIDDEN") : SR.T("Overlay.TitleBarShown", "TITLE BAR SHOWN"));
         }
         private System.Drawing.Point GetClientTopLeftOnScreen()
         {
@@ -2782,32 +2847,14 @@ namespace Kiritori.Views.LiveCapture
         // クライアント左上を「物理pxの CaptureRect.X/Y」に合わせる
         private void AlignClientTopLeftPhysical(string tag, bool topMost)
         {
-            // まず従来の計算で大まかに移動
-            var wantPhys = !SourceRectPhysical.IsEmpty
-                ? SourceRectPhysical
-                : DpiUtil.LogicalToPhysical(CaptureRect);
-
-            float sDst = this.DeviceDpi / 96f;
-            var ins = GetNcInsets();
-            int clientL = (int)Math.Round(wantPhys.X / sDst);
-            int clientT = (int)Math.Round(wantPhys.Y / sDst);
-            int newLeft = clientL - ins.Left;
-            int newTop = clientT - ins.Top;
-
-            SetWindowPos(this.Handle, IntPtr.Zero, newLeft, newTop, 0, 0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-
-            // ★最重要★：実際のクライアント左上を読んで、目標(物理)に“押し込む”
-            SnapClientTopLeftToPhysical(new Point(wantPhys.X, wantPhys.Y), tag);
-
-            var cur = GetClientTopLeftOnScreen();
-            Log.Debug($"{tag}: clientTL(final)=({cur.X},{cur.Y}) target=({wantPhys.X},{wantPhys.Y})", "LivePreview");
+            this.TopMost = topMost;
+            SnapClientTopLeftToPhysical(PhysicalCaptureRect.Location, tag);
         }
         private readonly Stopwatch _recFpsWatch = Stopwatch.StartNew();
         //private long _recLastTicks;
         private void RequestFrameInvalidate()
         {
-            if (!IsHandleCreated || IsDisposed || Disposing) return;
+            if (_privacyFailure || !IsHandleCreated || IsDisposed || Disposing) return;
             if (Interlocked.Exchange(ref _frameInvalidatePending, 1) != 0) return;
 
             try
@@ -2816,7 +2863,7 @@ namespace Kiritori.Views.LiveCapture
                 {
                     try
                     {
-                        if (IsDisposed || Disposing) return;
+                        if (_privacyFailure || IsDisposed || Disposing) return;
                         Invalidate();
                         if (!_firstFrameShown)
                         {
@@ -2824,20 +2871,9 @@ namespace Kiritori.Views.LiveCapture
                             _firstFrameReady = true;
                         }
 
-                        if (_tempExcludeUntilFirstFrame)
-                        {
-                            try
-                            {
-                                Log.Info("LivePreview: Disabled temporary capture exclusion after first frame.", "LivePreview");
-                                ApplyCaptureExclusion(false);
-                                if (_backend is GdiCaptureBackend gdi)
-                                    gdi.ExcludeWindow = IntPtr.Zero;
-                            }
-                            finally
-                            {
-                                _tempExcludeUntilFirstFrame = false;
-                            }
-                        }
+                        bool currentPreviewFrame;
+                        lock (_frameSync) currentPreviewFrame = _validatedBackendGeneration == Volatile.Read(ref _backendGeneration);
+                        if (currentPreviewFrame) CompleteTemporaryCaptureExclusion();
                     }
                     finally
                     {
@@ -2856,6 +2892,9 @@ namespace Kiritori.Views.LiveCapture
         }
 
         private void OnFrameArrived(LiveCaptureFrameEventArgs e)
+            => OnFrameArrivedCore(e, null, 0);
+
+        private void OnFrameArrivedCore(LiveCaptureFrameEventArgs e, LiveCaptureBackend backend, int generation)
         {
             Bitmap bmp = e?.Bitmap;
             if (Log.IsEnabled(LogLevel.Trace))
@@ -2870,179 +2909,23 @@ namespace Kiritori.Views.LiveCapture
 
             try
             {
-                if (Interlocked.CompareExchange(ref _closing, 0, 0) != 0) return;
-                if (_paused) return;
-                if (bmp == null) return;
-                Interlocked.Increment(ref _srcCount);
-
-                if (_fpsWindowWatch.ElapsedMilliseconds >= 1000)
+                if (_privacyFailure || Volatile.Read(ref _closing) != 0 || _sourceChanged || bmp == null ||
+                    (backend != null && !IsCurrentBackend(backend, generation))) return;
+                // Direct presentations account for their own source and display counts.
+                if (backend is WindowsGraphicsCaptureBackend gpu && ReferenceEquals(gpu, _directGpuBackend))
                 {
-                    _srcFps = Interlocked.Exchange(ref _srcCount, 0);
-                    _dispFps = Interlocked.Exchange(ref _dispCount, 0);
-                    _fps = _dispFps;
-                    _fpsWindowWatch.Restart();
-                    LogPerfStats();
-                    if (IsHandleCreated) BeginInvoke((Action)(() => Invalidate())); // オーバーレイ更新
+                    Interlocked.Increment(ref _directCpuTransfers);
+                    if (!gpu.DirectPreviewEnabled) Interlocked.Increment(ref _srcCount);
                 }
-                // MaxFPS 間引き
-                if (_maxFps > 0)
-                {
-                    double minIntervalMs = 1000.0 / _maxFps;
-                    if (_presentWatch.ElapsedMilliseconds < minIntervalMs) return;
-                }
-                _presentWatch.Restart();
+                else Interlocked.Increment(ref _srcCount);
                 LiveFrameEffect effect;
                 int mosaicBlockSize;
                 lock (_frameSync) { effect = _frameEffect; mosaicBlockSize = _mosaicBlockSize; }
-                if (effect != LiveFrameEffect.None && (recorder != null || gifQueue != null))
-                    recordingFrame = LiveFrameEffects.Apply(bmp, effect, mosaicBlockSize);
-                var outputFrame = recordingFrame ?? bmp;
-                if (recorder != null && bmp != null)
-                {
-                    recorder.UpdateLatestFrame(outputFrame); // 到着ベースで差し替え、送出はワーカーが一定間隔で実施
-                }
-                if (gifQueue != null && bmp != null)
-                {
-                    try
-                    {
-                        bool capReached = false;
-                        lock (_gifSync)
-                        {
-                            if (ReferenceEquals(_gifQueue, gifQueue) &&
-                                Interlocked.CompareExchange(ref _closing, 0, 0) == 0 &&
-                                !gifQueue.IsAddingCompleted)
-                            {
-                                int nowMs = (int)_gifClock.ElapsedMilliseconds;
-                                if (Environment.TickCount < _gifIgnoreUntilTick)
-                                {
-                                    _gifLastMs = nowMs;
-                                }
-                                else
-                                {
-                                    int deltaMs = nowMs - _gifLastMs; if (deltaMs < 0) deltaMs = 0;
-                                    int minIntervalMs = Math.Max(20, _gifMinIntervalCs * 10);
-                                    if (deltaMs >= minIntervalMs && gifQueue.Count < GifQueueCapacity)
-                                    {
-                                        int deltaCs = Math.Max(1, (int)Math.Round(deltaMs / 10.0));
-                                        long frameBytes = (long)outputFrame.Width * outputFrame.Height * 4L;
-                                        long availableBytes = GifMaxBufferedBytes - _gifBufferedBytes - _gifQueuedBytes;
-                                        if (frameBytes > availableBytes)
-                                        {
-                                            capReached = true;
-                                        }
-                                        else
-                                        {
-                                            // Reserve before allocating the clone; this budget stays held until the worker finishes the raw frame.
-                                            _gifQueuedBytes += frameBytes;
-                                            Bitmap queuedFrame = null;
-                                            try
-                                            {
-                                                queuedFrame = (Bitmap)outputFrame.Clone();
-                                                if (gifQueue.TryAdd((queuedFrame, deltaCs)))
-                                                {
-                                                    queuedFrame = null;
-                                                    _gifLastMs = nowMs;
-                                                }
-                                                else
-                                                {
-                                                    _gifQueuedBytes -= frameBytes;
-                                                }
-                                            }
-                                            catch
-                                            {
-                                                _gifQueuedBytes -= frameBytes;
-                                                throw;
-                                            }
-                                            finally
-                                            {
-                                                if (queuedFrame != null) queuedFrame.Dispose();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if (capReached) TryAutoStopGifIfCapReached();
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warn("Failed to enqueue GIF frame: " + ex.Message, "LivePreview");
-                    }
-                }
-                bool forceBySize = (_lastPresentedClientSize != this.ClientSize);
-                bool usesHashComparison = UsesHashComparison();
-                bool hasCurHash = false;
-                int curHash = 0;
-                bool shouldDraw;
-
-                if (!usesHashComparison)
-                {
-                    shouldDraw = true;
-                }
-                else // HashSkip / AdaptiveHashThrottle
-                {
-                    if (forceBySize || _lastFrameSize.IsEmpty || _lastFrameSize != bmp.Size)
-                    {
-                        shouldDraw = true; // サイズ変化・初回・サイズ不一致は描画
-                    }
-                    else
-                    {
-                        var sw = Stopwatch.StartNew();
-                        curHash = ComputeFastHash(bmp, step: 8);
-                        hasCurHash = true;
-                        sw.Stop(); _hashTimeTicksTotal += sw.ElapsedTicks; _hashCount++;
-
-                        shouldDraw = (curHash != _lastFrameHash);
-                    }
-                }
-
-                if (!shouldDraw)
-                {
-                    _skipCount++;
-                    UpdateAdaptiveThrottle(true);
-                    return;
-                }
-
-                UpdateAdaptiveThrottle(false);
-
-                var swDraw = Stopwatch.StartNew();
-
-                if (usesHashComparison && !hasCurHash)
-                {
-                    var sw = Stopwatch.StartNew();
-                    curHash = ComputeFastHash(bmp, step: 8);
-                    hasCurHash = true;
-                    sw.Stop(); _hashTimeTicksTotal += sw.ElapsedTicks; _hashCount++;
-                }
-
-                Bitmap old = null;
-                lock (_frameSync)
-                {
-                    if (Interlocked.CompareExchange(ref _closing, 0, 0) != 0) return;
-                    old = _latest;
-                    if (ownsIncoming)
-                    {
-                        _latest = bmp;
-                        consumedIncoming = true;
-                    }
-                    else
-                    {
-                        _latest = (Bitmap)bmp.Clone();
-                    }
-
-                    // 基準フレームはコピーせず、サイズとハッシュだけ保持する
-                    if (usesHashComparison && hasCurHash)
-                        _lastFrameHash = curHash;
-                    _lastFrameSize = bmp.Size;
-
-                    _lastPresentedClientSize = this.ClientSize; // サイズ基準を更新
-                }
-                old?.Dispose();
-                Interlocked.Increment(ref _dispCount);
-                RequestFrameInvalidate();
-
-                swDraw.Stop();
-                _drawTimeTicksTotal += swDraw.ElapsedTicks; _drawCount++;
+                OfferMp4InputFrame(bmp, recorder, backend, generation, effect, mosaicBlockSize, ref recordingFrame);
+                if (_privacyFailure || (backend != null && !IsCurrentBackend(backend, generation))) return;
+                if (gifQueue != null)
+                    OfferGifFrame(bmp, recordingFrame, effect, mosaicBlockSize, gifQueue, backend, generation, e.SourceSequence);
+                OfferPreviewFrame(bmp, ownsIncoming, backend, generation, e.SourceSequence, ref consumedIncoming);
             }
             finally
             {
@@ -3051,16 +2934,274 @@ namespace Kiritori.Views.LiveCapture
                     bmp.Dispose();
             }
         }
-        private static int ClampDelay(int cs) => Math.Min(65535, Math.Max(2, cs));
+        // A WGC capture can be silent after its last changed source frame.
+        // Keep one latest raw sample when GIF's independent rate gate cannot
+        // accept it yet. The ordinary periodic GDI producer does not need
+        // this extra copy; synthetic injection can exercise the WGC seam.
+        private void OfferGifFrame(Bitmap frame, Bitmap processed, LiveFrameEffect effect, int mosaic,
+            BlockingCollection<(Bitmap bmp, int deltaCs)> queue, LiveCaptureBackend backend, int generation,
+            long sourceSequence)
+        {
+            bool capReached = false;
+            try
+            {
+                lock (_gifSync)
+                {
+                    if (_privacyFailure || !ReferenceEquals(queue, _gifQueue) || queue.IsAddingCompleted || _sourceChanged ||
+                        Volatile.Read(ref _closing) != 0 ||
+                        (backend != null && !IsCurrentBackend(backend, generation))) return;
+                    if (_gifIgnoreUntilTick != 0 && unchecked(Environment.TickCount - _gifIgnoreUntilTick) < 0) return;
+                    _gifIgnoreUntilTick = 0;
+                    if (sourceSequence > 0)
+                    {
+                        if (_gifObservedGeneration == generation && sourceSequence <= _gifObservedSequence) return;
+                        _gifObservedGeneration = generation;
+                        _gifObservedSequence = sourceSequence;
+                    }
+
+                    long nowMs = _gifClock.ElapsedMilliseconds;
+                    int fps = _gifOpt?.GifFps ?? 10;
+                    bool due = GifSampleDueLocked(queue, nowMs, fps);
+                    bool retainTrailing = backend == null || backend is WindowsGraphicsCaptureBackend;
+                    if (!due && !retainTrailing) return;
+
+                    long bytes = (long)frame.Width * frame.Height * 4L;
+                    long replacedBytes = _gifTrailingFrame == null ? 0 :
+                        (long)_gifTrailingFrame.Width * _gifTrailingFrame.Height * 4L;
+                    if (bytes > GifMaxBufferedBytes - _gifBufferedBytes - _gifQueuedBytes + replacedBytes)
+                    {
+                        capReached = true;
+                    }
+                    else
+                    {
+                        // Dispose the superseded latest sample before cloning
+                        // a replacement; ownership and accounting never grow
+                        // beyond the same shared queue/retained byte budget.
+                        ClearGifTrailingLocked();
+                        _gifQueuedBytes += bytes;
+                        Bitmap owned = null;
+                        bool transferred = false;
+                        try
+                        {
+                            if (processed != null)
+                                owned = (Bitmap)processed.Clone();
+                            else if (due && effect != LiveFrameEffect.None)
+                                owned = LiveFrameEffects.Apply(frame, effect, mosaic);
+                            else
+                                owned = (Bitmap)frame.Clone();
+
+                            if (_privacyFailure || _sourceChanged || Volatile.Read(ref _closing) != 0 ||
+                                (backend != null && !IsCurrentBackend(backend, generation))) return;
+                            if (due && queue.TryAdd((owned, GifElapsedCs(_gifLastMs, nowMs))))
+                            {
+                                owned = null;
+                                transferred = true;
+                                _gifLastMs = nowMs;
+                            }
+                            else if (retainTrailing)
+                            {
+                                // Keep raw pixels for a rejected sample. Apply
+                                // the captured effect only if it is actually
+                                // admitted later, not on every skipped frame.
+                                _gifTrailingFrame = owned;
+                                _gifTrailingEffect = processed != null || due ? LiveFrameEffect.None : effect;
+                                _gifTrailingMosaic = mosaic;
+                                _gifTrailingBackend = backend;
+                                _gifTrailingGeneration = generation;
+                                _gifTrailingCapturedMs = nowMs;
+                                owned = null;
+                                transferred = true;
+                                ScheduleGifTrailingLocked(queue);
+                            }
+                        }
+                        finally
+                        {
+                            owned?.Dispose();
+                            if (!transferred) _gifQueuedBytes = Math.Max(0, _gifQueuedBytes - bytes);
+                        }
+                    }
+                }
+                if (capReached) TryAutoStopGifIfCapReached(queue);
+            }
+            catch (Exception ex) { Log.Warn("GIF input sample: " + ex.Message, "LivePreview"); }
+        }
+
+        // Reserve one physical queue slot for an eligible trailing frame when
+        // the user stops immediately while the worker is still catching up.
+        private bool GifQueueHasInputSlot(BlockingCollection<(Bitmap bmp, int deltaCs)> queue)
+            => queue.Count < (queue.BoundedCapacity > 0 ? queue.BoundedCapacity : GifQueueCapacity) - 1;
+
+        private bool NeedsGifInputSlot(int fps) => LiveFrameDemand.NeedsPreviewSampling(fps, _effectiveBackendFps);
+
+        private bool GifSampleDueLocked(BlockingCollection<(Bitmap bmp, int deltaCs)> queue, long nowMs, int fps)
+        {
+            if (!GifQueueHasInputSlot(queue) || GifElapsedCs(_gifLastMs, nowMs) < 2) return false;
+            return !NeedsGifInputSlot(fps) || _gifInputDeadline.TryTake(Stopwatch.GetTimestamp(), fps);
+        }
+
+        private void ClearGifTrailingLocked(bool disposeTimer = false)
+        {
+            if (_gifTrailingFrame != null)
+            {
+                _gifQueuedBytes = Math.Max(0, _gifQueuedBytes -
+                    (long)_gifTrailingFrame.Width * _gifTrailingFrame.Height * 4L);
+                _gifTrailingFrame.Dispose();
+                _gifTrailingFrame = null;
+            }
+            _gifTrailingBackend = null;
+            if (disposeTimer)
+            {
+                _gifTrailingTimer?.Dispose();
+                _gifTrailingTimer = null;
+            }
+            else _gifTrailingTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+
+        private void ScheduleGifTrailingLocked(BlockingCollection<(Bitmap bmp, int deltaCs)> queue)
+        {
+            if (_gifTrailingFrame == null || !ReferenceEquals(queue, _gifQueue) ||
+                queue.IsAddingCompleted || Volatile.Read(ref _closing) != 0 || _sourceChanged || _privacyFailure) return;
+            int fps = _gifOpt?.GifFps ?? 10;
+            long nowMs = _gifClock.ElapsedMilliseconds;
+            int delay = NeedsGifInputSlot(fps) ? _gifInputDeadline.DelayMilliseconds(Stopwatch.GetTimestamp(), fps) : 0;
+            if (GifElapsedCs(_gifLastMs, nowMs) < 2)
+                delay = Math.Max(delay, (int)Math.Max(1L, 20L - Math.Max(0L, nowMs - _gifLastMs)));
+            if (!GifQueueHasInputSlot(queue)) delay = Math.Max(delay, 15);
+            // A timer belongs to this exact queue. A late callback from an
+            // earlier recording cannot affect the replacement session.
+            if (_gifTrailingTimer == null)
+                _gifTrailingTimer = new System.Threading.Timer(_ => FlushGifTrailing(queue), null,
+                    Timeout.Infinite, Timeout.Infinite);
+            _gifTrailingTimer.Change(Math.Max(1, delay), Timeout.Infinite);
+        }
+
+        private bool GifTrailingSourceCurrent()
+        {
+            if (_privacyFailure || _sourceChanged) return false;
+            var backend = _gifTrailingBackend;
+            if (backend == null) return true; // explicitly injected synthetic frames only
+            return ReferenceEquals(backend, _backend) && _gifTrailingGeneration == Volatile.Read(ref _backendGeneration) &&
+                _selectedSourceIdentity != null && _selectedSourceIdentity.Matches(PhysicalCaptureRect);
+        }
+
+        private void FlushGifTrailing(BlockingCollection<(Bitmap bmp, int deltaCs)> queue)
+        {
+            try
+            {
+                lock (_gifSync)
+                {
+                    if (!ReferenceEquals(queue, _gifQueue) || _gifTrailingFrame == null ||
+                        Volatile.Read(ref _closing) != 0 || queue.IsAddingCompleted) return;
+                    if (!GifTrailingSourceCurrent())
+                    {
+                        ClearGifTrailingLocked();
+                        return;
+                    }
+                    long nowMs = _gifClock.ElapsedMilliseconds;
+                    if (!GifSampleDueLocked(queue, nowMs, _gifOpt?.GifFps ?? 10))
+                    {
+                        ScheduleGifTrailingLocked(queue);
+                        return;
+                    }
+                    PublishGifTrailingLocked(queue, nowMs);
+                    if (_gifTrailingFrame != null) ScheduleGifTrailingLocked(queue);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Trailing GIF sample: " + ex.Message, "LivePreview");
+                lock (_gifSync)
+                    if (ReferenceEquals(queue, _gifQueue)) ClearGifTrailingLocked();
+            }
+        }
+
+        private void PublishGifTrailingLocked(BlockingCollection<(Bitmap bmp, int deltaCs)> queue, long sampleMs)
+        {
+            if (_gifTrailingFrame == null) return;
+            if (_gifTrailingEffect != LiveFrameEffect.None)
+            {
+                // Bounded one-frame transform overlap. The prepared bitmap
+                // has exactly the same dimensions and replaces its reservation.
+                var transformed = LiveFrameEffects.Apply(_gifTrailingFrame, _gifTrailingEffect, _gifTrailingMosaic);
+                _gifTrailingFrame.Dispose();
+                _gifTrailingFrame = transformed;
+                _gifTrailingEffect = LiveFrameEffect.None;
+            }
+            if (!GifTrailingSourceCurrent())
+            {
+                ClearGifTrailingLocked();
+                return;
+            }
+            int delta = GifElapsedCs(_gifLastMs, sampleMs);
+            if (delta < 2 || !queue.TryAdd((_gifTrailingFrame, delta))) return;
+            // Transfer the existing reservation directly to the worker.
+            _gifTrailingFrame = null;
+            _gifTrailingBackend = null;
+            _gifLastMs = sampleMs;
+            _gifTrailingTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+
+        private void FlushGifTrailingAtStopLocked(BlockingCollection<(Bitmap bmp, int deltaCs)> queue, long stopMs)
+        {
+            try
+            {
+                if (_gifTrailingFrame == null || !GifTrailingSourceCurrent()) return;
+                // If Stop wins before the deadline, preserve the final sample
+                // only when both preceding and final durations can represent
+                // at least 2cs of measured time. Never show a future frame
+                // earlier than its actual capture time or stretch the GIF.
+                long sampleMs = Math.Max(_gifTrailingCapturedMs, _gifLastMs + 20L);
+                if (GifElapsedCs(_gifLastMs, sampleMs) >= 2 && GifElapsedCs(sampleMs, stopMs) >= 2)
+                    PublishGifTrailingLocked(queue, sampleMs);
+            }
+            catch (Exception ex) { Log.Warn("Final trailing GIF sample: " + ex.Message, "LivePreview"); }
+            finally { ClearGifTrailingLocked(disposeTimer: true); }
+        }
+
+        private static int GifElapsedCs(long fromMs, long toMs)
+        {
+            if (fromMs < 0 || toMs <= fromMs) return 0;
+            long fromCs = fromMs / 10 + (fromMs % 10 >= 5 ? 1 : 0);
+            long toCs = toMs / 10 + (toMs % 10 >= 5 ? 1 : 0);
+            return (int)Math.Min(int.MaxValue, Math.Max(0, toCs - fromCs));
+        }
+
+        private static int AddGifDelay(int current, int delta) =>
+            (int)Math.Min(int.MaxValue, (long)Math.Max(0, current) + Math.Max(0, delta));
+
+        private static void FinalizeGifTimeline(IList<int> delays, int tail)
+        {
+            if (delays == null || delays.Count == 0) return;
+            int last = delays.Count - 1;
+            delays[last] = AddGifDelay(delays[last], tail);
+            // Browser-friendly minimum delay (2cs). The accepted sample cadence
+            // is >= 2cs; only an immediate final stop can produce a shorter
+            // last frame. Borrow the few centiseconds from its predecessor
+            // when possible instead of adding duration to every frame.
+            if (delays[last] < 2)
+            {
+                int missing = 2 - delays[last];
+                if (last > 0)
+                {
+                    int available = Math.Max(0, delays[last - 1] - 2);
+                    int borrowed = Math.Min(missing, available);
+                    delays[last - 1] -= borrowed;
+                }
+                delays[last] = 2;
+            }
+        }
 
         private void LogPerfStats()
         {
+            int hashes = Interlocked.Exchange(ref _hashCount, 0);
+            int draws = Interlocked.Exchange(ref _drawCount, 0);
+            int skips = Interlocked.Exchange(ref _skipCount, 0);
             double tickToMs = 1000.0 / Stopwatch.Frequency;
-            double hashAvg = (_hashCount > 0) ? (_hashTimeTicksTotal * tickToMs) / _hashCount : 0;
-            double drawAvg = (_drawCount > 0) ? (_drawTimeTicksTotal * tickToMs) / _drawCount : 0;
-            Log.Info($"PerfStats: DrawFPS={_dispFps}, SrcFPS={_srcFps}, Backend={_effectiveCaptureBackend}, Policy={_policy}, BackendFps={_effectiveBackendFps}, IdleThrottle={ShouldIdleThrottle()}, AdaptiveSkipStreak={_adaptiveSkipStreak}, Skip={_skipCount}, HashAvg={hashAvg:F3}ms, DrawAvg={drawAvg:F3}ms (hashCount={_hashCount}, drawCount={_drawCount})", "LivePreview");
-            _hashTimeTicksTotal = _drawTimeTicksTotal = 0;
-            _hashCount = _drawCount = _skipCount = 0;
+            long hashTicks = Interlocked.Exchange(ref _hashTimeTicksTotal, 0);
+            long drawTicks = Interlocked.Exchange(ref _drawTimeTicksTotal, 0);
+            double hashAvg = hashes > 0 ? hashTicks * tickToMs / hashes : 0;
+            double drawAvg = draws > 0 ? drawTicks * tickToMs / draws : 0;
+            Log.Info($"PerfStats: PaintedFPS={_dispFps}, SrcFPS={_srcFps}, Backend={_effectiveCaptureBackend}, Policy={_policy}, BackendFps={_effectiveBackendFps}, IdleThrottle={ShouldIdleThrottle()}, AdaptiveSkipStreak={_adaptiveSkipStreak}, Skip={skips}, HashAvg={hashAvg:F3}ms, PublishAvg={drawAvg:F3}ms (hashCount={hashes}, publishCount={draws})", "LivePreview");
         }
 
         private void UpdatePerf(object state)
@@ -3111,6 +3252,7 @@ namespace Kiritori.Views.LiveCapture
 
             SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            if (!EnsureRequiredCaptureExclusion()) return;
 
             RedrawWindow(h, IntPtr.Zero, IntPtr.Zero,
                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME | RDW_ALLCHILDREN);
@@ -3123,6 +3265,7 @@ namespace Kiritori.Views.LiveCapture
                 SetWindowPos(this.Handle, IntPtr.Zero, this.Left, this.Top, w + 1, hgt + 1, SWP_NOZORDER | SWP_NOACTIVATE);
                 SetWindowPos(this.Handle, IntPtr.Zero, this.Left, this.Top, w, hgt,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                if (!EnsureRequiredCaptureExclusion()) return;
             }
 
             _captionHidden = true;
@@ -3146,6 +3289,7 @@ namespace Kiritori.Views.LiveCapture
                 SetWindowLong(h, GWL_STYLE, restoredStyle);
                 SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                if (!EnsureRequiredCaptureExclusion()) return;
                 RedrawWindow(h, IntPtr.Zero, IntPtr.Zero,
                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME | RDW_ALLCHILDREN);
             }
@@ -3170,6 +3314,7 @@ namespace Kiritori.Views.LiveCapture
 
             SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            if (!EnsureRequiredCaptureExclusion()) return;
 
             RedrawWindow(h, IntPtr.Zero, IntPtr.Zero,
                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME | RDW_ALLCHILDREN);
@@ -3183,6 +3328,7 @@ namespace Kiritori.Views.LiveCapture
                     SWP_NOZORDER | SWP_NOACTIVATE);
                 SetWindowPos(h, IntPtr.Zero, this.Left, this.Top, w, hgt,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                if (!EnsureRequiredCaptureExclusion()) return;
             }
         }
         private const int WM_MOUSEMOVE = 0x0200;
@@ -3197,7 +3343,11 @@ namespace Kiritori.Views.LiveCapture
         // 必要なら既存を使ってOK（例：GetCloseRect() があるならそれを使う）
         private bool IsPointOverClose(Point p)
         {
-            var rc = GetCloseRect(); // 既存ヘルパ
+            if (!ShouldShowInlineClose()) return false;
+            // Also guard transient hover/DPI changes if the last HUD paint
+            // has not yet caught up to the canonical layout.
+            var rc = GetCloseRect();
+            if (_hudAlpha > 0 && rc.IntersectsWith(_hudRect)) return false;
             return !rc.IsEmpty && rc.Contains(p);
         }
 
@@ -3291,10 +3441,9 @@ namespace Kiritori.Views.LiveCapture
                 var pt = this.PointToClient(Cursor.Position);
 
                 // Close button
-                if (ShouldShowInlineClose() && GetCloseRect().Contains(pt))
+                if (IsPointOverClose(pt))
                 {
-                    _closeDown = true;
-                    Invalidate(GetCloseRect());
+                    BeginInlineClosePress();
                     return;
                 }
                 // HUD area(pause/resume)
@@ -3328,10 +3477,9 @@ namespace Kiritori.Views.LiveCapture
                 var pt = this.PointToClient(Cursor.Position);
 
                 // 閉じるボタン（既存動作は維持）
-                if (ShouldShowInlineClose() && GetCloseRect().Contains(pt))
+                if (IsPointOverClose(pt))
                 {
-                    _closeDown = true;
-                    Invalidate(GetCloseRect());
+                    BeginInlineClosePress();
                     return;
                 }
 
@@ -3355,7 +3503,9 @@ namespace Kiritori.Views.LiveCapture
             }
             else if (m.Msg == WM_MOUSEMOVE)
             {
-                UpdateCloseHover(this.PointToClient(Cursor.Position));
+                var closeCursor = this.PointToClient(Cursor.Position);
+                SetInlineCloseWindowHot(ClientRectangle.Contains(closeCursor));
+                UpdateCloseHover(closeCursor);
 
                 if (_maybeDrag && (Control.MouseButtons & MouseButtons.Left) != 0)
                 {
@@ -3386,15 +3536,18 @@ namespace Kiritori.Views.LiveCapture
                 // 閉じるボタン（既存動作）
                 if (_closeDown)
                 {
+                    bool insideX = IsPointOverClose(this.PointToClient(Cursor.Position));
                     _closeDown = false;
-                    bool insideX = GetCloseRect().Contains(this.PointToClient(Cursor.Position));
-                    Invalidate(GetCloseRect());
+                    Capture = false;
+                    var rect = GetCloseRect();
+                    if (!rect.IsEmpty) Invalidate(rect);
                     if (insideX)
                     {
                         Log.Info("LivePreviewWindow closed by user (icon)", "LivePreview");
                         this.Close();
-                        return;
                     }
+                    // Releasing outside cancels close, not a drag or HUD click.
+                    return;
                 }
 
                 // クリック／ドラッグ判定 ---
@@ -3581,66 +3734,152 @@ namespace Kiritori.Views.LiveCapture
             r.Intersect(this.ClientRectangle);
             return r;
         }
+        private CaptureExclusionState ReadPrivacyState()
+        {
+            return CaptureExclusionPolicy.Query(() =>
+            {
+                if (!IsHandleCreated || !GetWindowDisplayAffinity(Handle, out uint affinity)) return null;
+                return affinity;
+            });
+        }
+
+        private void RefreshPrivacyMenuState()
+        {
+            _privacyState = ReadPrivacyState();
+            UpdatePrivacyMenuState();
+        }
+
+        private void UpdatePrivacyMenuState()
+        {
+            if (_miPrivacy != null)
+            {
+                _miPrivacy.CheckState = _privacyState == CaptureExclusionState.Excluded
+                    ? CheckState.Checked : _privacyState == CaptureExclusionState.Included
+                        ? CheckState.Unchecked : CheckState.Indeterminate;
+                _miPrivacy.ToolTipText = _privacyState == CaptureExclusionState.Unknown
+                    ? SR.T("Privacy.Unknown", "Windows capture exclusion could not be verified.")
+                    : SR.T("Desc.HideFromCapture", "Requests Windows screen-capture exclusion. Not guaranteed for every capture method.");
+            }
+            if (_backend is GdiCaptureBackend gdi)
+                gdi.ExcludeWindow = _privacyState == CaptureExclusionState.Excluded ? Handle : IntPtr.Zero;
+        }
+
         private bool ApplyCaptureExclusion(bool exclude)
         {
-            if (!SupportsExcludeFromCapture())
-            {
-                _privacyExclusionEnabled = false;
-                return false;
-            }
-
-            uint mode = exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE;
-            try
-            {
-                if (!SetWindowDisplayAffinity(this.Handle, mode))
-                    return false;
-
-                _privacyExclusionEnabled = exclude;
-
-                // 反映を確実にするための再描画（任意）
-                try
-                {
-                    // NativeMethods.RedrawWindow(...) があるなら使う
-                    this.Invalidate(true);
-                    this.Update();
-                }
-                catch { /* no-op */ }
-
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
+            bool success = CaptureExclusionPolicy.Apply(exclude,
+                mode => IsHandleCreated && SetWindowDisplayAffinity(Handle, mode),
+                ReadPrivacyState, out _privacyState);
+            UpdatePrivacyMenuState();
+            Invalidate(true);
+            return success;
         }
 
-        private bool QueryCaptureExclusion()
+        private bool PrepareCaptureExclusion()
         {
-            try
+            if (_privacyFailure) return false;
+            bool required = _privacyRequired;
+            _tempExcludeUntilFirstFrame = !required;
+            if (!ApplyCaptureExclusion(true) && required)
             {
-                if (GetWindowDisplayAffinity(this.Handle, out uint a))
-                    return (a == WDA_EXCLUDEFROMCAPTURE);
+                FailPrivacyClosed();
+                return false;
             }
-            catch { /* no-op */ }
-            return false;
+            return true;
         }
 
+        private void CompleteTemporaryCaptureExclusion()
+        {
+            if (!_tempExcludeUntilFirstFrame || _privacyFailure) return;
+            _tempExcludeUntilFirstFrame = false;
+            if (!_privacyRequired &&
+                !ApplyCaptureExclusion(false))
+                NotifyPrivacyChangeFailed();
+        }
+
+        private bool EnsureRequiredCaptureExclusion()
+        {
+            if (_privacyFailure) return false;
+            if (_privacyRequired && CaptureExclusionPolicy.MustStop(true, ReadPrivacyState()) &&
+                !ApplyCaptureExclusion(true))
+            {
+                FailPrivacyClosed();
+                return false;
+            }
+            return true;
+        }
+
+        private bool SetPrivacyCheckedOpacity(double opacity)
+        {
+            if (!EnsureRequiredCaptureExclusion()) return false;
+            Opacity = opacity;
+            if (!EnsureRequiredCaptureExclusion()) return false;
+            RefreshPrivacyMenuState();
+            return true;
+        }
+
+        private void NotifyPrivacyChangeFailed()
+        {
+            Log.Warn("Windows capture exclusion change could not be verified.", "LivePreview");
+            try
+            {
+                MainApp?.NotifyIcon?.ShowBalloonTip(5000, "Kiritori",
+                    SR.T("Privacy.ChangeFailed", "Could not change or save screen-capture exclusion."), ToolTipIcon.Warning);
+            }
+            catch { }
+        }
+
+        private void FailPrivacyClosed()
+        {
+            if (_privacyFailure) return;
+            _privacyFailure = true;
+            _deferReveal = false;
+            _tempExcludeUntilFirstFrame = false;
+            // A failed setter must never prevent scheduling the close.
+            try { _revealGuard?.Stop(); } catch { }
+            try { Opacity = 0; } catch (Exception ex)
+            {
+                Log.Warn("Unable to change failed preview opacity: " + ex.Message, "LivePreview");
+                try { Hide(); } catch { }
+            }
+            // Freeze existing accepted recording work without admitting new
+            // source frames. The volatile failure gate also covers producers,
+            // delayed samples and asynchronous start continuations.
+            try { _mp4StartCts?.Cancel(); } catch (Exception ex) { Log.Warn("Cancel MP4 start: " + ex.Message, "LivePreview"); }
+            try { CancelPendingGifStart(); } catch (Exception ex) { Log.Warn("Cancel GIF start: " + ex.Message, "LivePreview"); }
+            try { StopRecording(); } catch (Exception ex) { Log.Warn("Stop MP4: " + ex.Message, "LivePreview"); }
+            try { CloseGifRecording(); } catch (Exception ex) { Log.Warn("Stop GIF: " + ex.Message, "LivePreview"); }
+            Log.Warn("Required Windows capture exclusion could not be verified; closing hidden preview.", "LivePreview");
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (IsDisposed || Disposing) return;
+                    try { Hide(); } finally { Close(); }
+                    var result = MessageBox.Show(
+                        SR.T("Privacy.RequiredFailed", "Windows screen-capture exclusion could not be verified. This preview will close to avoid further exposure. Turn off exclusion for future previews?"),
+                        "Kiritori", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                    if (result == DialogResult.Yes)
+                    {
+                        var settings = Properties.Settings.Default;
+                        bool previous = settings.LivePreviewPrivacyMode;
+                        settings.LivePreviewPrivacyMode = false;
+                        try { settings.Save(); }
+                        catch
+                        {
+                            settings.LivePreviewPrivacyMode = previous;
+                            MessageBox.Show(SR.T("Privacy.ChangeFailed", "Could not change or save screen-capture exclusion."),
+                                "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
+                }));
+            }
+            catch (InvalidOperationException) { }
+        }
 
         private Rectangle GetHoverInvalidateRect()
         {
             return (_hoverAlpha > 0) ? this.ClientRectangle : Rectangle.Empty;
         }
-        private static bool SupportsExcludeFromCapture()
-        {
-            return true;
-            // try
-            // {
-            //     var v = Environment.OSVersion.Version; // 10.0.19041+ を目安
-            //     return (v.Major > 10) || (v.Major == 10 && v.Build >= 19041);
-            // }
-            // catch { return false; }
-        }
-
         // ===== Win32 =====
         [StructLayout(LayoutKind.Sequential)]
         private struct RECT { public int Left, Top, Right, Bottom; }
@@ -3695,10 +3934,21 @@ namespace Kiritori.Views.LiveCapture
             catch { return false; }
         }
 
-        private void ResizeToKeepClient(Size client)
+        private void ResizeToKeepClient(Size client) => ResizeToKeepClientCore(client, true);
+
+        // Zoom changes only client geometry. Do not reapply nonclient style
+        // or issue the +1/-1 shadow redraw workaround on every key press.
+        private void ResizeToKeepClientForZoom(Size client) => ResizeToKeepClientCore(client, false);
+
+        private void ResizeToKeepClientCore(Size client, bool refreshNonClient)
         {
             if (!IsHandleCreated) return;
             var h = this.Handle;
+            if (!refreshNonClient && GetClientRect(h, out RECT existing) &&
+                existing.Right - existing.Left == client.Width && existing.Bottom - existing.Top == client.Height)
+                return;
+            uint resizeFlags = SWP_NOZORDER | SWP_NOACTIVATE |
+                (refreshNonClient ? SWP_FRAMECHANGED : SWP_NOMOVE);
 
             Log.Debug($"ResizeToKeepClient: reqClient={client.Width}x{client.Height}, CaptionHidden={_captionHidden}, DeviceDpi={this.DeviceDpi}", "LivePreview");
 
@@ -3714,9 +3964,9 @@ namespace Kiritori.Views.LiveCapture
 
                 SetWindowPos(h, IntPtr.Zero, this.Left, this.Top,
                             newW, newH,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                            resizeFlags);
 
-                ForceRefreshNonClient();
+                if (refreshNonClient) ForceRefreshNonClient();
 
                 var insH = GetNcInsets();
                 Log.Debug($"ResizeToKeepClient(hidden): applied outer={newW}x{newH}, Insets {InsetsStr(insH)}", "LivePreview");
@@ -3735,7 +3985,7 @@ namespace Kiritori.Views.LiveCapture
             Log.Debug($"ResizeToKeepClient: current Insets {InsetsStr(ins)} => target outer={newW}x{newH} (style=0x{style:X8}, ex=0x{exstyle:X8})", "LivePreview");
 
             SetWindowPos(h, IntPtr.Zero, this.Left, this.Top, newW, newH,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                        resizeFlags);
 
             // ② 実測クライアントと要求との差を見て微調整
             if (GetClientRect(h, out RECT crc))
@@ -3751,11 +4001,11 @@ namespace Kiritori.Views.LiveCapture
                 {
                     SetWindowPos(h, IntPtr.Zero, this.Left, this.Top,
                                 newW + dW, newH + dH,
-                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                                resizeFlags);
                 }
             }
 
-            ForceRefreshNonClient();
+            if (refreshNonClient) ForceRefreshNonClient();
 
             // ③ 最終状態を記録
             var ins2 = GetNcInsets();
@@ -3766,8 +4016,12 @@ namespace Kiritori.Views.LiveCapture
             }
         }
         private FfmpegPipeRecorder _rec;
-        private readonly object _recStopSync = new object();
-        private readonly List<Task> _recStopTasks = new List<Task>();
+        private CancellationTokenSource _mp4StartCts;
+        private int _mp4UiGeneration;
+        private static readonly object _recStopSync = new object();
+        private static readonly List<Task> _recStopTasks = new List<Task>();
+        private static int _mp4SaveSequence;
+        private static int _gifSaveSequence;
         private static string ResolveLivePreviewBaseFolderOrNull()
         {
             string folder = null;
@@ -3793,7 +4047,11 @@ namespace Kiritori.Views.LiveCapture
                 baseFolder = Path.Combine(Path.GetTempPath(), "Kiritori");
             };
             Log.Debug($"ResolveLivePreviewSavePath: baseFolder='{baseFolder}' ext='{ext}'", "LivePreview");
-            var file = $"Kiritori_{DateTime.Now:yyyyMMdd_HHmmss}{ext}";
+            var file = string.Equals(ext, ".mp4", StringComparison.OrdinalIgnoreCase)
+                ? $"Kiritori_{DateTime.Now:yyyyMMdd_HHmmssfff}_{Interlocked.Increment(ref _mp4SaveSequence):D4}{ext}"
+                : string.Equals(ext, ".gif", StringComparison.OrdinalIgnoreCase)
+                    ? $"Kiritori_{DateTime.Now:yyyyMMdd_HHmmssfff}_{Interlocked.Increment(ref _gifSaveSequence):D4}{ext}"
+                    : $"Kiritori_{DateTime.Now:yyyyMMdd_HHmmss}{ext}";
             return EnsureUniquePath(Path.Combine(baseFolder, file));
         }
         private static string EnsureUniquePath(string path)
@@ -3810,81 +4068,152 @@ namespace Kiritori.Views.LiveCapture
             return Path.Combine(dir, $"{name}_{DateTime.Now:HHmmssfff}{ext}");
         }
 
-        private void StartRecordingMp4(string path, int width, int height, int fps)
+        private bool CanContinueMp4Start(CancellationTokenSource request) =>
+            !Services.Updates.ManagedUpdateGate.Shared.IsActive && !_privacyFailure && !_sourceChanged && ReferenceEquals(_mp4StartCts, request) && !request.IsCancellationRequested &&
+            Interlocked.CompareExchange(ref _closing, 0, 0) == 0 && !IsDisposed && _miRecording?.Checked == true;
+
+        private async Task<bool> TryStartRecordingMp4Async(CancellationTokenSource request)
         {
-            Log.Debug($"StartRecordingMp4 path='{path}' size={width}x{height} fps={fps}", "LivePreview");
-            var ffmpegPath = FfmpegLocator.Resolve(autoInstall: true, owner: this);
+            var ct = request.Token;
+            var resolution = await Task.Run(() =>
+            {
+                var exe = FfmpegLocator.Resolve(false, null, ct);
+                var canInstall = exe == null && !ExtensionsManager.IsExplicitlyDisabled("ffmpeg") &&
+                    (!ExtensionsManager.IsInstalled("ffmpeg") || ExtensionsManager.RequiresSecurityUpgrade("ffmpeg"));
+                return Tuple.Create(exe, canInstall);
+            }, ct);
+            if (!CanContinueMp4Start(request)) return false;
+            string ffmpegPath = resolution.Item1;
+            if (ffmpegPath == null && resolution.Item2)
+            {
+                // Confirmation and its modal progress UI belong to the WinForms thread.
+                if (ExtensionsAuto.TryEnsure("ffmpeg", this, prompt: true, throwOnDecline: true))
+                    ffmpegPath = await Task.Run(() => FfmpegLocator.Resolve(false, null, ct), ct);
+            }
+            if (!CanContinueMp4Start(request)) return false;
+            if (string.IsNullOrWhiteSpace(ffmpegPath)) throw new FileNotFoundException("FFmpeg could not be verified.");
+            if (!await PrepareRecordingFrameAsync(ct))
+                throw new InvalidOperationException(SR.T("Overlay.RecordingNoCurrentFrame", "No current capture frame. Try again."));
+            if (!CanContinueMp4Start(request)) return false;
+            StartRecordingMp4(ResolveLivePreviewSavePath(".mp4"), ffmpegPath);
+            return true;
+        }
+
+        private void StartRecordingMp4(string path, string ffmpegPath)
+        {
+            Size frameSize;
+            lock (_frameSync)
+                frameSize = _latest?.Size ?? Size.Empty;
+
+            if (frameSize.IsEmpty)
+            {
+                frameSize = PhysicalCaptureRect.Size;
+            }
+
+            // An unlimited capture rate still needs a fixed rate for MP4.
+            int fps = MaxFps > 0 ? MaxFps : 30;
+            Log.Debug($"StartRecordingMp4 path='{path}' size={frameSize.Width}x{frameSize.Height} fps={fps}", "LivePreview");
             if (string.IsNullOrWhiteSpace(ffmpegPath))
                 throw new FileNotFoundException("ffmpeg.exe not found.");
 
             var old = Interlocked.Exchange(ref _rec, null);
             if (old != null) StopRecorderInBackground(old, openWhenDone: false);
+            ClearMp4Trailing();
 
-            _rec = new FfmpegPipeRecorder(
+            var recorder = new FfmpegPipeRecorder(
                 new FfmpegPipeOptions
                 {
                     OutputPath = path,
-                    Width = width,
-                    Height = height,
+                    AllowAlternateOutputPath = true,
+                    Width = frameSize.Width,
+                    Height = frameSize.Height,
                     Fps = fps,
                     Kind = OutputKind.Mp4,
                     FfmpegPath = ffmpegPath,
                 });
-            _rec.Start();
+            try
+            {
+                recorder.Faulted += HandleRecorderFault;
+                recorder.Start();
+                // Seed a source-verified current frame, including a static
+                // desktop whose WGC backend might not emit immediately.
+                using (var seed = CloneCurrentFrame())
+                {
+                    if (seed == null) throw new InvalidOperationException("No current frame to record.");
+                    recorder.UpdateLatestFrame(seed);
+                }
+                _mp4InputDeadline.Reset();
+                Interlocked.Exchange(ref _rec, recorder);
+                ApplyEffectiveBackendFps();
+            }
+            catch
+            {
+                recorder.Dispose();
+                throw;
+            }
+        }
+
+        private void HandleRecorderFault(FfmpegPipeRecorder recorder)
+        {
+            // FFmpeg can terminate between frames. Restore the menu/badge on the UI thread,
+            // but a late failure from an older recorder must not stop a newer session.
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (!ReferenceEquals(Interlocked.CompareExchange(ref _rec, null, recorder), recorder)) return;
+                    StopRecorderInBackground(recorder, openWhenDone: false);
+                    ClearMp4Trailing();
+                    if (_miRecording?.Checked == true) _miRecording.Checked = false;
+                    RefreshLiveBadgeState();
+                    ShowOverlay(SR.T("Overlay.RecordingFailed", "REC FAILED"));
+                }));
+            }
+            catch (InvalidOperationException) { /* window is closing; shutdown owns the active recorder */ }
         }
 
         private void StopRecording()
         {
             var rec = Interlocked.Exchange(ref _rec, null);
-            if (rec == null) return;
-
-            StopRecorderInBackground(rec, openWhenDone: true);
+            if (rec != null) StopRecorderInBackground(rec, openWhenDone: true);
+            ClearMp4Trailing();
+            ApplyEffectiveBackendFps();
         }
 
         private void StopRecorderInBackground(FfmpegPipeRecorder rec, bool openWhenDone)
         {
             if (rec == null) return;
-            var outPath = rec.Options?.OutputPath;
+            string outPath = null;
+            var generation = Volatile.Read(ref _mp4UiGeneration);
 
+            // Freeze the recording clock at the user action, not at eventual ThreadPool dispatch.
+            Task frozenStop;
+            try { frozenStop = rec.StopAsync(rec.GracefulExitTimeoutMs); }
+            catch (Exception ex) { frozenStop = Task.FromException(ex); }
             Task stopTask = null;
             stopTask = Task.Run(async () =>
             {
+                bool saved = false;
+                bool recovered = false;
                 try
                 {
-                    await rec.StopAsync(rec.GracefulExitTimeoutMs).ConfigureAwait(false);
+                    await frozenStop.ConfigureAwait(false);
+                    outPath = rec.PublishedOutputPath;
+                    saved = !string.IsNullOrEmpty(outPath) && File.Exists(outPath);
                 }
                 catch (Exception ex)
                 {
-                    Log.Debug("Stop recorder EX: " + ex.Message, "LivePreview");
+                    Log.Error("Stop recorder EX: " + ex.Message, "LivePreview");
+                    outPath = rec.RecoveryOutputPath;
+                    recovered = !string.IsNullOrEmpty(outPath) && File.Exists(outPath);
+                    saved = recovered;
                 }
                 finally
                 {
                     try { rec.Dispose(); } catch { }
                 }
 
-                if (!openWhenDone) return;
-                if (!string.IsNullOrEmpty(outPath) && File.Exists(outPath))
-                {
-                    try
-                    {
-                        BeginInvoke((Action)(() =>
-                        {
-                            try
-                            {
-                                Process.Start("explorer.exe", $"/select,\"{outPath}\"");
-                                ShowOverlay("REC SAVED");
-                            }
-                            catch (Exception ex)
-                            {
-                                Log.Debug("Open Explorer EX: " + ex.Message, "LivePreview");
-                            }
-                        }));
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Debug("Notify recorder stop EX: " + ex.Message, "LivePreview");
-                    }
-                }
+                NotifyMp4SaveComplete(outPath, saved, recovered, openWhenDone, generation);
             });
 
             lock (_recStopSync)
@@ -3900,7 +4229,92 @@ namespace Kiritori.Views.LiveCapture
             }, TaskScheduler.Default);
         }
 
-        private void WaitForRecorderStopsOnExit(int timeoutMs)
+        private void NotifyMp4SaveComplete(string path, bool saved, bool recovered, bool revealFile, int generation)
+        {
+            bool failed = !saved;
+            if (failed) Interlocked.Increment(ref _unreportedRecordingFailures);
+            if (recovered) lock (_recStopSync) _unreportedRecoveredMp4Paths.Add(path);
+            string message = recovered ? SR.T("Overlay.RecordingRecovered", "RECOVERED RECORDING")
+                : saved ? SR.T("Overlay.RecordingSaved", "REC SAVED")
+                : SR.T("Overlay.RecordingFailed", "REC FAILED");
+            Action tray = () =>
+            {
+                try
+                {
+                    var main = MainApp;
+                    if (main != null && !main.IsDisposed && !main.Disposing && main.NotifyIcon != null)
+                    {
+                        main.NotifyIcon.ShowBalloonTip(4000, "Kiritori",
+                            saved ? message + Environment.NewLine + path : message,
+                            failed ? ToolTipIcon.Error : recovered ? ToolTipIcon.Warning : ToolTipIcon.Info);
+                        if (failed) Interlocked.Decrement(ref _unreportedRecordingFailures);
+                        if (recovered) lock (_recStopSync) _unreportedRecoveredMp4Paths.Remove(path);
+                    }
+                }
+                catch (Exception ex) { Log.Warn("MP4 tray notification: " + ex.Message, "LivePreview"); }
+            };
+            try
+            {
+                if (revealFile && IsHandleCreated && !IsDisposed && Volatile.Read(ref _closing) == 0)
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        try
+                        {
+                            if (Volatile.Read(ref _closing) != 0 || IsDisposed || Disposing ||
+                                generation != Volatile.Read(ref _mp4UiGeneration))
+                            {
+                                tray();
+                                return;
+                            }
+                            ShowOverlay(message);
+                            if (failed) Interlocked.Decrement(ref _unreportedRecordingFailures);
+                            if (saved && File.Exists(path))
+                            {
+                                Process.Start("explorer.exe", $"/select,\"{path}\"");
+                                if (recovered) lock (_recStopSync) _unreportedRecoveredMp4Paths.Remove(path);
+                            }
+                        }
+                        catch (Exception ex) { Log.Debug("MP4 completion notification: " + ex.Message, "LivePreview"); }
+                    }));
+                    return;
+                }
+                var owner = MainApp;
+                if (owner != null && owner.IsHandleCreated && !owner.IsDisposed && !owner.Disposing)
+                    owner.BeginInvoke(tray);
+            }
+            catch (Exception ex) { Log.Debug("MP4 completion notification failed: " + ex.Message, "LivePreview"); }
+        }
+
+        private static readonly List<CancellationTokenSource> _gifStopCancellations = new List<CancellationTokenSource>();
+        private static int _unreportedRecordingFailures;
+        private static readonly HashSet<string> _unreportedRecoveredMp4Paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        internal static string[] ConsumeUnreportedRecoveredMp4Paths()
+        {
+            lock (_recStopSync)
+            {
+                var paths = new List<string>(_unreportedRecoveredMp4Paths).ToArray();
+                _unreportedRecoveredMp4Paths.Clear();
+                return paths;
+            }
+        }
+
+        // UI-thread check, including pending starts and closed preview windows
+        // whose GIF/MP4 finalization is represented by a background task.
+        internal static bool HasManagedUpdateRecordingWork()
+        {
+            lock (_recStopSync)
+                foreach (var task in _recStopTasks)
+                    if (task != null && !task.IsCompleted) return true;
+            foreach (Form form in Application.OpenForms)
+                if (form is LivePreviewWindow preview && !preview.IsDisposed &&
+                    (preview.IsRecordingActive() || preview.IsGifStopInProgress() ||
+                     preview._mp4StartCts != null || preview._gifStartCts != null)) return true;
+            return false;
+        }
+
+        internal static bool WaitForAllRecorderStopsOnExit(int timeoutMs)
         {
             Task[] pending;
             lock (_recStopSync)
@@ -3913,12 +4327,36 @@ namespace Kiritori.Views.LiveCapture
                 pending = list.ToArray();
             }
 
-            if (pending.Length == 0) return;
+            if (pending.Length == 0) return true;
 
-            try { Task.WaitAll(pending, timeoutMs); }
-            catch (AggregateException ex) { Log.Debug("Recorder stop wait EX: " + ex.Message, "LivePreview"); }
-            catch (Exception ex) { Log.Debug("Recorder stop wait EX: " + ex.Message, "LivePreview"); }
+            try
+            {
+                if (Task.WaitAll(pending, Math.Max(0, timeoutMs))) return true;
+                Log.Warn("Recording finalization is still pending.", "LivePreview");
+                return false;
+            }
+            catch (AggregateException ex)
+            {
+                Log.Warn("Recorder stop wait: " + ex.GetBaseException().Message, "LivePreview");
+                foreach (var task in pending)
+                    if (!task.IsCompleted) return false;
+                return true;
+            }
         }
+
+        // Called only after the user explicitly chooses to abandon unfinished
+        // recordings at application exit. Do not terminate accepted background
+        // work merely because a bounded wait expired.
+        internal static void CancelPendingGifFinalizations()
+        {
+            CancellationTokenSource[] pending;
+            lock (_recStopSync) pending = _gifStopCancellations.ToArray();
+            foreach (var cancellation in pending)
+                try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        internal static bool ConsumeUnreportedRecordingFailures()
+            => Interlocked.Exchange(ref _unreportedRecordingFailures, 0) > 0;
         private void ShowGifStartNoticeIfNeeded()
         {
             if (_gifStartNoticeShownOnce) return;
@@ -3935,39 +4373,35 @@ namespace Kiritori.Views.LiveCapture
             int? maxWidth = null;
             try
             {
-                var p = _gifOpt?.GetType().GetProperty("MaxWidth");
-                if (p != null)
-                {
-                    var v = p.GetValue(_gifOpt, null);
-                    if (v is int mw && mw > 0) maxWidth = mw;
-                }
+                int value = Properties.Settings.Default.GifMaxWidth;
+                if (value > 0) maxWidth = value;
             }
-            catch { /* ignore */ }
+            catch { }
 
             // ---- 多言語文字列（英語をフォールバックに） ----
             string title = SR.T("GifNotice.Title", "About GIF recording");
             string header = SR.T("GifNotice.Header", "Animated GIF recording has the following limitations:");
             string fpsFmt = SR.T("GifNotice.Line.Fps", "• Frame rate: up to {0} fps (time-based downsampling)");
             string sizeGen = SR.T("GifNotice.Line.SizeGeneric",
-                                    "• Size optimization: downscale / palette reduction to keep file size small");
+                                    "• Size optimization: limits the longer side");
             string sizeFmt = SR.T("GifNotice.Line.SizeWithWidth",
-                                    "• Size optimization: max width {0}px (downscale / palette reduction)");
+                                    "• Size optimization: longer side limited to {0}px");
             string limOn = SR.T("GifNotice.Line.LimitOn",
                                     "• Time limit: auto-stop after {0} seconds");
             string limOff = SR.T("GifNotice.Line.LimitOff",
-                                    "• Time limit: none (auto-stop disabled)");
+                                    "• Time limit: none (safety limits still apply)");
             string footer = SR.T("GifNotice.Footer",
-                                    "You can adjust these in Appearance > Live Preview.");
+                                    "Adjust these under Recording & GIF > GIF creation.");
             string optLine = opt
-                ? SR.T("GifNotice.Line.OptimizeOn",  "• Size optimization: enabled (downscale / palette reduction)")
-                : SR.T("GifNotice.Line.OptimizeOff", "• Size optimization: disabled");
+                ? SR.T("GifNotice.Line.OptimizeOn",  "• Size optimization: enabled (limits the longer side)")
+                : SR.T("GifNotice.Line.OptimizeOff", "• Size optimization: disabled (GIF color reduction still applies)");
 
             // ---- メッセージ組み立て ----
             var sb = new StringBuilder();
             sb.AppendLine(header).AppendLine();
             sb.AppendLine(string.Format(fpsFmt, fps));
             sb.AppendLine(optLine).AppendLine();
-            sb.AppendLine(maxWidth.HasValue ? string.Format(sizeFmt, maxWidth.Value) : sizeGen);
+            if (opt) sb.AppendLine(maxWidth.HasValue ? string.Format(sizeFmt, maxWidth.Value) : sizeGen);
             sb.AppendLine(maxSec > 0 ? string.Format(limOn, maxSec) : limOff);
             sb.AppendLine().AppendLine(footer);
 
@@ -3983,52 +4417,14 @@ namespace Kiritori.Views.LiveCapture
 
         private void CloseGifRecording()
         {
+            CancelPendingGifStart();
+            // Closing an active live window has the same recording semantics
+            // as MP4: save accepted frames. A previous explicit Stop already
+            // detached the queue and owns its finalization.
+            lock (_gifSync)
+                if (_gifQueue == null) return;
             Interlocked.Exchange(ref _gifStopGate, 1);
-            BlockingCollection<(Bitmap bmp, int deltaCs)> queue;
-            Thread worker;
-            lock (_gifSync)
-            {
-                queue = _gifQueue;
-                _gifQueue = null;
-                worker = _gifWorkerThread;
-                _gifWorkerThread = null;
-                if (queue != null && !queue.IsAddingCompleted)
-                {
-                    try { queue.CompleteAdding(); } catch { }
-                }
-            }
-
-            // A null queue means StopGifRecordAndSave already owns this session and its cleanup.
-            if (queue == null) return;
-            DrainGifQueue(queue); // discard pending frames before joining so close does not encode a backlog
-            if (worker != null && worker.IsAlive && !worker.Join(2000))
-            {
-                Log.Warn("GIF worker is still running during close; deferring cleanup until it exits", "LivePreview");
-                Task.Run(() =>
-                {
-                    try { worker.Join(); } catch { }
-                    DisposeClosedGifSession(queue);
-                });
-                return;
-            }
-            DisposeClosedGifSession(queue);
-        }
-
-        private void DisposeClosedGifSession(BlockingCollection<(Bitmap bmp, int deltaCs)> queue)
-        {
-            DrainGifQueue(queue);
-            try { queue?.Dispose(); } catch { }
-            lock (_gifSync)
-            {
-                if (_gifFrames != null)
-                    foreach (var frame in _gifFrames) { try { frame.Dispose(); } catch { } }
-                _gifFrames = null;
-                _gifDelaysCs = null;
-                _gifPendingDelayCs = 0;
-                _gifBufferedBytes = 0;
-                _gifQueuedBytes = 0;
-                _gifTick?.Reset();
-            }
+            StopGifRecordAndSaveCore(null, notifyPreview: false);
         }
 
         private void DrainGifQueue(BlockingCollection<(Bitmap bmp, int deltaCs)> queue)
@@ -4053,12 +4449,13 @@ namespace Kiritori.Views.LiveCapture
 
         private bool StartGifRecord()
         {
-            if (IsGifStopInProgress()) return false;
+            if (_sourceChanged || IsDisposed || Disposing || IsGifStopInProgress() ||
+                Volatile.Read(ref _closing) != 0) return false;
 
             ShowGifStartNoticeIfNeeded();
 
             int setFps = 10;
-            try { setFps = Math.Max(1, Properties.Settings.Default.GifMaxFps); } catch {}
+            try { setFps = Math.Max(1, Math.Min(30, Properties.Settings.Default.GifMaxFps)); } catch {}
             bool useOpt = true;
             try { useOpt = Properties.Settings.Default.GifOptimize; } catch {}
             int setWidth = 0;
@@ -4072,42 +4469,60 @@ namespace Kiritori.Views.LiveCapture
             };
             var queue = new BlockingCollection<(Bitmap, int)>(boundedCapacity: GifQueueCapacity);
 
-            _gifClock.Restart();
-            _gifLastMs = 0;
-            int minIntervalCs = Math.Max(2, (int)Math.Round(100.0 / Math.Max(1, opt.GifFps)));
-            var worker = new Thread(() => GifWorkerLoop(queue, opt, minIntervalCs))
+            var worker = new Thread(() => GifWorkerLoop(queue, opt))
             { IsBackground = true, Name = "GifWorker" };
 
             BlockingCollection<(Bitmap, int)> oldQueue;
+            Bitmap seed = CloneCurrentFrame();
+            long seedBytes = seed == null ? 0 : (long)seed.Width * seed.Height * 4;
+            if (seed == null || seedBytes > GifMaxBufferedBytes)
+            {
+                seed?.Dispose();
+                queue.Dispose();
+                return false;
+            }
             lock (_gifSync)
             {
-                if (Interlocked.CompareExchange(ref _closing, 0, 0) != 0 || _gifFrames != null || _gifDelaysCs != null)
+                if (_sourceChanged || Volatile.Read(ref _closing) != 0 || _gifFinalizationActive ||
+                    _gifFrames != null || _gifDelaysCs != null || _selectedSourceIdentity == null || !_selectedSourceIdentity.Matches(PhysicalCaptureRect))
                 {
+                    seed.Dispose();
                     queue.Dispose();
                     return false;
                 }
 
+                ClearGifTrailingLocked(disposeTimer: true);
+                _gifObservedGeneration = -1;
+                _gifObservedSequence = 0;
+                _gifInputDeadline.Reset();
+                _gifAutoStopPosted = false;
+                Interlocked.Increment(ref _gifUiGeneration);
+                _gifClock.Restart();
+                _gifLastMs = 0;
                 _gifOpt = opt;
                 _gifFrames = new List<Bitmap>();
                 _gifDelaysCs = new List<int>();
                 _gifPendingDelayCs = 0;
                 _gifBufferedBytes = 0;
-                _gifQueuedBytes = 0;
+                _gifQueuedBytes = seedBytes;
                 _gifTick.Reset();
-                _gifMinIntervalCs = minIntervalCs;
 
                 oldQueue = _gifQueue;
                 _gifQueue = queue;
                 _gifWorkerThread = worker;
+                queue.Add((seed, 0));
                 try { worker.Start(); }
                 catch
                 {
+                    _gifClock.Stop();
+                    _gifLastMs = -1;
                     _gifQueue = null;
                     _gifWorkerThread = null;
                     _gifFrames = null;
                     _gifDelaysCs = null;
                     _gifBufferedBytes = 0;
                     _gifQueuedBytes = 0;
+                    while (queue.TryTake(out var abandoned)) abandoned.Item1?.Dispose();
                     queue.Dispose();
                     throw;
                 }
@@ -4137,15 +4552,35 @@ namespace Kiritori.Views.LiveCapture
                 _gifLimitTimer.Start();
             }
 
+            ApplyEffectiveBackendFps();
             return true;
         }
         private void StopGifRecordAndSave(string path)
+            => StopGifRecordAndSaveCore(path, notifyPreview: true);
+
+        private void StopGifRecordAndSaveCore(string path, bool notifyPreview)
         {
             BlockingCollection<(Bitmap bmp, int deltaCs)> q;
             Thread wt;
             lock (_gifSync)
             {
-                q = _gifQueue; _gifQueue = null;
+                q = _gifQueue;
+                if (q == null)
+                {
+                    // No new work: a Stop already owns the detached session.
+                    // Do not reset the gate of that still-running save.
+                    if (!_gifFinalizationActive) Interlocked.Exchange(ref _gifStopGate, 0);
+                    return;
+                }
+                _gifFinalizationActive = true;
+                long stopMs = _gifClock.ElapsedMilliseconds;
+                FlushGifTrailingAtStopLocked(q, stopMs);
+                _gifQueue = null;
+                if (_gifLastMs >= 0)
+                    _gifPendingDelayCs = AddGifDelay(_gifPendingDelayCs,
+                        GifElapsedCs(_gifLastMs, stopMs));
+                _gifClock.Stop();
+                _gifLastMs = -1;
                 wt = _gifWorkerThread; _gifWorkerThread = null;
                 if (q != null && !q.IsAddingCompleted)
                 {
@@ -4153,24 +4588,45 @@ namespace Kiritori.Views.LiveCapture
                 }
             }
 
-            ShowOverlay("SAVING GIF");
+            // Register the *entire* save, including delayed consumer join and
+            // publication, under the same lock as the exit snapshot. Capture
+            // the cancellation token before the task can finish and dispose it.
+            var cancellation = new CancellationTokenSource();
+            CancellationToken token = cancellation.Token;
+            Task finalization;
+            lock (_recStopSync)
+            {
+                finalization = Task.Run(() => FinishGifRecordAndSave(q, wt, path, token));
+                _recStopTasks.Add(finalization);
+                _gifStopCancellations.Add(cancellation);
+            }
+            finalization.ContinueWith(t =>
+            {
+                if (t.IsFaulted) Log.Warn("GIF finalization task: " + t.Exception.GetBaseException().Message, "LivePreview");
+                lock (_recStopSync)
+                {
+                    _recStopTasks.Remove(finalization);
+                    _gifStopCancellations.Remove(cancellation);
+                }
+                cancellation.Dispose();
+            }, TaskScheduler.Default);
 
-            Task.Run(() => FinishGifRecordAndSave(q, wt, path));
+            if (notifyPreview && Volatile.Read(ref _closing) == 0)
+            {
+                // The finalization is already owned even if an unrelated
+                // rate/overlay update fails during window teardown.
+                try
+                {
+                    ApplyEffectiveBackendFps();
+                    ShowOverlay(SR.T("Overlay.SavingGif", "SAVING GIF"));
+                }
+                catch (Exception ex) { Log.Warn("GIF stop UI: " + ex.Message, "LivePreview"); }
+            }
         }
 
-        private void FinishGifRecordAndSave(BlockingCollection<(Bitmap bmp, int deltaCs)> q, Thread wt, string path)
+        private void FinishGifRecordAndSave(BlockingCollection<(Bitmap bmp, int deltaCs)> q, Thread wt, string path,
+            CancellationToken cancellationToken)
         {
-            if (wt != null && wt.IsAlive && !wt.Join(30000))
-            {
-                Log.Warn("GIF worker is still running; deferring finalization until it exits", "LivePreview");
-                Task.Run(() =>
-                {
-                    try { wt.Join(); } catch { }
-                    FinishGifRecordAndSave(q, null, path);
-                });
-                return;
-            }
-
             string savedPath = null;
             Exception saveError = null;
             bool noFrames = false;
@@ -4179,6 +4635,13 @@ namespace Kiritori.Views.LiveCapture
 
             try
             {
+                // Keep the queue/retained bitmaps alive until the sole consumer
+                // exits. Never run delayed continuation work outside the registry.
+                if (wt != null && wt.IsAlive && !wt.Join(30000))
+                {
+                    Log.Warn("GIF worker is still running; finalization remains pending", "LivePreview");
+                    wt.Join();
+                }
                 DrainGifQueue(q);
                 q?.Dispose();
 
@@ -4186,6 +4649,8 @@ namespace Kiritori.Views.LiveCapture
                 {
                     if (_gifFrames == null || _gifDelaysCs == null || _gifFrames.Count == 0)
                     {
+                        if (_gifFrames != null)
+                            foreach (var frame in _gifFrames) { try { frame.Dispose(); } catch { } }
                         _gifFrames = null;
                         _gifDelaysCs = null;
                         _gifPendingDelayCs = 0;
@@ -4207,12 +4672,8 @@ namespace Kiritori.Views.LiveCapture
                 try
                 {
                     // 最後の遅延をローカル配列に反映
-                    if (frames.Count > 0 && pendingCs > 0)
-                    {
-                        int last = delays.Count - 1;
-                        int sum  = delays[last] + pendingCs;
-                        delays[last] = Math.Min(65535, Math.Max(2, sum));
-                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    FinalizeGifTimeline(delays, pendingCs);
 
                     // パス未指定なら必ず解決（設定→既存→フォールバック）
                     if (string.IsNullOrWhiteSpace(path))
@@ -4220,9 +4681,8 @@ namespace Kiritori.Views.LiveCapture
 
                     Log.Info("[LivePreview] Saving GIF to: " + path, "LivePreview"); // ★ここだけで出す
 
-                    GifWriter.SaveAnimatedGif(frames, delays, path, true);
-                    savedPath = path;
-                    Log.Info($"[LivePreview] GIF saved: {path}", "LivePreview");
+                    savedPath = GifWriter.SaveAnimatedGifUnique(frames, delays, path, true, cancellationToken);
+                    Log.Info($"[LivePreview] GIF saved: {savedPath}", "LivePreview");
                 }
                 finally
                 {
@@ -4242,137 +4702,165 @@ namespace Kiritori.Views.LiveCapture
 
         private void NotifyGifSaveComplete(string path, Exception error, bool noFrames)
         {
+            int generation = Volatile.Read(ref _gifUiGeneration);
+            // Complete data ownership independently of whether a closing
+            // form can receive a queued UI notification.
+            lock (_gifSync)
+            {
+                _gifFinalizationActive = false;
+                Interlocked.Exchange(ref _gifStopGate, 0);
+            }
+            bool failed = error != null || noFrames;
+            // Track unreported failures until an active UI actually displays
+            // them. A queued callback may be lost when the message loop exits.
+            if (failed) Interlocked.Increment(ref _unreportedRecordingFailures);
+            string message = error != null
+                ? SR.T("Overlay.GifSaveFailed", "GIF SAVE FAILED")
+                : noFrames ? SR.T("Overlay.NoGifFrames", "NO GIF FRAMES")
+                : SR.T("Overlay.GifSaved", "GIF SAVED");
+
+            Action trayNotification = () =>
+            {
+                try
+                {
+                    var main = MainApp;
+                    if (main != null && !main.IsDisposed && !main.Disposing && main.NotifyIcon != null)
+                    {
+                        main.NotifyIcon.ShowBalloonTip(4000, "Kiritori",
+                            failed ? message : message + Environment.NewLine + path,
+                            failed ? ToolTipIcon.Error : ToolTipIcon.Info);
+                        if (failed) Interlocked.Decrement(ref _unreportedRecordingFailures);
+                    }
+                }
+                catch (Exception ex) { Log.Warn("GIF tray notification: " + ex.Message, "LivePreview"); }
+            };
             try
             {
-                if (IsHandleCreated && !IsDisposed)
+                if (IsHandleCreated && !IsDisposed && Volatile.Read(ref _closing) == 0)
                 {
                     BeginInvoke((Action)(() =>
                     {
-                        if (error != null)
-                            ShowOverlay("GIF SAVE FAILED");
-                        else if (noFrames)
-                            ShowOverlay("NO GIF FRAMES");
-                        else
-                            ShowOverlay("GIF SAVED");
-
-                        _iconBadge?.SetState(LiveBadgeState.Rendering);
-                        Interlocked.Exchange(ref _gifStopGate, 0);
-
                         try
                         {
-                            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                            if (Volatile.Read(ref _closing) != 0 || IsDisposed || Disposing ||
+                                generation != Volatile.Read(ref _gifUiGeneration))
+                            {
+                                trayNotification();
+                                return;
+                            }
+                            ShowOverlay(message);
+                            RefreshLiveBadgeState();
+                            if (failed) Interlocked.Decrement(ref _unreportedRecordingFailures);
+                            if (!failed && !string.IsNullOrWhiteSpace(path) && File.Exists(path))
                                 Process.Start("explorer.exe", $"/select,\"{path}\"");
                         }
-                        catch (Exception ex)
-                        {
-                            Log.Debug("Open Explorer EX: " + ex.Message, "LivePreview");
-                        }
+                        catch (Exception ex) { Log.Debug("GIF completion notification: " + ex.Message, "LivePreview"); }
                     }));
                     return;
                 }
+                var owner = MainApp;
+                if (owner != null && owner.IsHandleCreated && !owner.IsDisposed && !owner.Disposing)
+                    owner.BeginInvoke(trayNotification);
             }
-            catch (Exception ex)
-            {
-                Log.Debug("GIF completion notification failed: " + ex.Message, "LivePreview");
-            }
-
-            Interlocked.Exchange(ref _gifStopGate, 0);
+            catch (Exception ex) { Log.Debug("GIF completion notification failed: " + ex.Message, "LivePreview"); }
         }
 
-        private bool TryAddGifFrameLocked(Bitmap frame, int delayCs, out bool capReached)
+        private bool TryAddGifFrameLocked(Bitmap frame, int delayCs, long reservedBytes, out bool capReached)
         {
             capReached = false;
-            if (_gifFrames == null || _gifDelaysCs == null)
-            {
-                frame.Dispose();
-                return false;
-            }
+            if (_gifFrames == null || _gifDelaysCs == null) return false;
 
             long frameBytes = (long)frame.Width * frame.Height * 4L;
-            bool byteCapReached = frameBytes > GifMaxBufferedBytes - _gifBufferedBytes - _gifQueuedBytes;
+            bool byteCapReached = frameBytes > GifMaxBufferedBytes - _gifBufferedBytes - (_gifQueuedBytes - reservedBytes);
             if (_gifFrames.Count >= GifMaxBufferedFrames || byteCapReached)
             {
                 capReached = true;
-                frame.Dispose();
                 if (byteCapReached)
                     Log.Warn($"GIF memory cap reached at {_gifBufferedBytes / (1024 * 1024)} MB", "LivePreview");
-                return false;
+                return false; // caller retains and disposes rejected bitmap
             }
 
             _gifFrames.Add(frame);
-            _gifDelaysCs.Add(ClampDelay(delayCs));
+            _gifDelaysCs.Add(Math.Max(0, delayCs));
+            _gifQueuedBytes = Math.Max(0, _gifQueuedBytes - reservedBytes);
             _gifBufferedBytes += frameBytes;
             capReached = _gifFrames.Count >= GifMaxBufferedFrames ||
                          _gifBufferedBytes + _gifQueuedBytes >= GifMaxBufferedBytes;
             return true;
         }
 
-        private void GifWorkerLoop(BlockingCollection<(Bitmap bmp, int deltaCs)> queue, GifRecordOptions opt, int minIntervalCs)
+        private void GifWorkerLoop(BlockingCollection<(Bitmap bmp, int deltaCs)> queue, GifRecordOptions opt)
         {
             if (queue == null) return;
-
-            int workerPendingCs = 0;
-            int workerLastHash = 0;
-            bool firstFrame = true;
-
+            // Producer is the sole FPS sampler. Each accepted item contributes
+            // its elapsed time to the *previous* visible sample, never adds an
+            // artificial 2cs to every frame, and duplicates add holds only.
+            int leadingCs = 0;
             try
             {
                 foreach (var item in queue.GetConsumingEnumerable())
                 {
                     Bitmap raw = item.bmp;
+                    Bitmap prepared = null;
                     long rawBytes = (long)raw.Width * raw.Height * 4L;
-                    int deltaCs = item.deltaCs;
+                    long reservedBytes = rawBytes;
+                    bool queuedBytesReleased = false;
+                    bool capReached = false;
+                    int firstDelay = 0;
                     try
                     {
-                        workerPendingCs += deltaCs;
-
-                        if (firstFrame)
+                        Bitmap previous = null;
+                        lock (_gifSync)
                         {
-                            bool capReached = false;
-                            // 最初のフレーム：即座に追加し、pending は保持（以後に積む）
-                            using (var prepped = PrepareGifFrame(raw, opt))
+                            if (_gifFrames != null && _gifDelaysCs != null && _gifFrames.Count > 0)
                             {
-                                lock (_gifSync)
-                                {
-                                    if (_gifFrames != null)
-                                    {
-                                        bool added = TryAddGifFrameLocked((Bitmap)prepped.Clone(), 2, out capReached);
-                                        if (added)
-                                        {
-                                            workerLastHash = ComputeFastHash(prepped, opt.HashStep);
-                                            firstFrame = false;
-                                        }
-                                    }
-                                }
+                                int last = _gifFrames.Count - 1;
+                                previous = _gifFrames[last];
+                                _gifDelaysCs[last] = AddGifDelay(_gifDelaysCs[last], item.deltaCs);
                             }
-                            if (capReached) TryAutoStopGifIfCapReached();
-                        }
-                        else if (workerPendingCs >= minIntervalCs)
-                        {
-                            bool capReached = false;
-                            using (var prepped = PrepareGifFrame(raw, opt))
+                            else
                             {
-                                lock (_gifSync)
-                                {
-                                    if (_gifFrames != null && _gifDelaysCs != null && _gifDelaysCs.Count > 0)
-                                    {
-                                        int last = _gifDelaysCs.Count - 1;
-                                        _gifDelaysCs[last] = ClampDelay(_gifDelaysCs[last] + workerPendingCs);
-                                        workerPendingCs = 0;
+                                // If an initial sample failed to prepare, hold
+                                // the first successful sample for elapsed time.
+                                leadingCs = AddGifDelay(leadingCs, item.deltaCs);
+                                firstDelay = leadingCs;
+                            }
+                        }
 
-                                        int hash = ComputeFastHash(prepped, opt.HashStep);
-                                        if (hash != workerLastHash)
-                                        {
-                                            bool added = TryAddGifFrameLocked((Bitmap)prepped.Clone(), 2, out capReached);
-                                            if (added)
-                                                workerLastHash = hash;
-                                        }
-                                    }
-                                }
+                        prepared = PrepareGifFrame(raw, opt);
+                        if (!ReferenceEquals(prepared, raw))
+                        {
+                            raw.Dispose();
+                            raw = null;
+                            lock (_gifSync)
+                            {
+                                // The one temporary resize overlap is bounded by a raw
+                                // plus its smaller output. Keep output reserved
+                                // until transferred or disposed.
+                                long outputBytes = (long)prepared.Width * prepared.Height * 4L;
+                                _gifQueuedBytes = Math.Max(0, _gifQueuedBytes - (rawBytes - outputBytes));
+                                reservedBytes = outputBytes;
                             }
-                            if (capReached) TryAutoStopGifIfCapReached();
                         }
-                        // interval未満のフレームは前処理せずスキップ
+                        // This worker alone mutates its session's recorded
+                        // frames. Stop/close joins the worker before disposing
+                        // them, so compare outside _gifSync without blocking
+                        // the capture producer on a full pixel scan.
+                        bool same = previous != null && GifFramesEqual(previous, prepared);
+                        lock (_gifSync)
+                        {
+                            if (!same && TryAddGifFrameLocked(prepared, firstDelay, reservedBytes, out capReached))
+                            {
+                                queuedBytesReleased = true;
+                                // Transfer the prepared bitmap (including the
+                                // original enqueue clone when not resized),
+                                // not another full-image clone.
+                                if (ReferenceEquals(prepared, raw)) raw = null;
+                                prepared = null;
+                                leadingCs = 0;
+                            }
+                        }
+                        if (capReached) TryAutoStopGifIfCapReached(queue);
                     }
                     catch (Exception ex)
                     {
@@ -4380,9 +4868,12 @@ namespace Kiritori.Views.LiveCapture
                     }
                     finally
                     {
-                        try { raw.Dispose(); } catch { }
-                        lock (_gifSync)
-                            _gifQueuedBytes = Math.Max(0, _gifQueuedBytes - rawBytes);
+                        if (ReferenceEquals(prepared, raw)) raw = null;
+                        try { prepared?.Dispose(); } catch { }
+                        try { raw?.Dispose(); } catch { }
+                        if (!queuedBytesReleased)
+                            lock (_gifSync)
+                                _gifQueuedBytes = Math.Max(0, _gifQueuedBytes - reservedBytes);
                     }
                 }
             }
@@ -4390,129 +4881,109 @@ namespace Kiritori.Views.LiveCapture
             {
                 Log.Warn("GifWorker loop error: " + ex.Message, "LivePreview");
             }
-
-            // 残り pending を _gifPendingDelayCs に書き戻す（StopGifRecordAndSave が最後に使う）
-            lock (_gifSync)
-            {
-                _gifPendingDelayCs += workerPendingCs;
-            }
         }
 
         private static Bitmap PrepareGifFrame(Bitmap src, GifRecordOptions opt)
         {
-            Bitmap work = src;
-
-            // 0) Posterize を使うなら事前に 32bppArgb に正規化（PArgb→Argb 変換）
-            if (opt != null && opt.Posterize && work.PixelFormat != PixelFormat.Format32bppArgb)
-            {
-                var conv = work.Clone(
-                    new Rectangle(0, 0, work.Width, work.Height),
-                    PixelFormat.Format32bppArgb
-                );
-                if (!ReferenceEquals(work, src)) work.Dispose();
-                work = conv;
-            }
-
-            // 1) 縮小
+            // Keep full screen colors until the GIF writer builds its exact
+            // or adaptive palette. Resize first when requested; otherwise
+            // transfer the producer's owned bitmap without a duplicate clone.
             if (opt != null && opt.UseOptimization && opt.MaxWidth > 0)
             {
-                int w = work.Width, h = work.Height;
+                int w = src.Width, h = src.Height;
                 int longSide = Math.Max(w, h);
                 if (longSide > opt.MaxWidth)
                 {
                     double scale = (double)opt.MaxWidth / longSide;
                     int nw = Math.Max(1, (int)Math.Round(w * scale));
                     int nh = Math.Max(1, (int)Math.Round(h * scale));
-                    var resized = ResizeBitmap(work, nw, nh);
-                    if (!ReferenceEquals(work, src)) work.Dispose();
-                    work = resized;
+                    return ResizeBitmap(src, nw, nh);
                 }
             }
-
-            // 2) ポスタライズ（ここからは常に 32bppArgb になっている）
-            if (opt != null && opt.Posterize)
-            {
-                var reduced = Posterize332(work);
-                if (!ReferenceEquals(work, reduced)) work.Dispose();
-                work = reduced;
-            }
-
-            return work;
+            return src;
         }
 
+        private static bool GifFramesEqual(Bitmap a, Bitmap b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null || a.Size != b.Size) return false;
+            var rect = new Rectangle(Point.Empty, a.Size);
+            var ad = a.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                var bd = b.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    unsafe
+                    {
+                        for (int y = 0; y < rect.Height; y++)
+                        {
+                            var ar = (int*)((byte*)ad.Scan0 + y * ad.Stride);
+                            var br = (int*)((byte*)bd.Scan0 + y * bd.Stride);
+                            for (int x = 0; x < rect.Width; x++)
+                                if (ar[x] != br[x]) return false;
+                        }
+                    }
+                    return true;
+                }
+                finally { b.UnlockBits(bd); }
+            }
+            finally { a.UnlockBits(ad); }
+        }
 
         private static Bitmap ResizeBitmap(Bitmap src, int width, int height)
         {
-            var dst = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(dst))
-            {
-                g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
-                g.SmoothingMode      = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
-                g.InterpolationMode  = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                g.DrawImage(src, new Rectangle(0,0,width,height));
-            }
-            return dst;
-        }
-
-        // 3/3/2bit に丸める（最大256色内）:  R:3bit, G:3bit, B:2bit
-        private static Bitmap Posterize332(Bitmap src)
-        {
-            var rect = new Rectangle(0, 0, src.Width, src.Height);
-            var dst = new Bitmap(src.Width, src.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-
-            var sd = src.LockBits(rect, ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            var dd = dst.LockBits(rect, ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var dst = new Bitmap(width, height, PixelFormat.Format32bppArgb);
             try
             {
-                unsafe
+                using (var g = Graphics.FromImage(dst))
+                using (var edges = new ImageAttributes())
                 {
-                    byte* sp = (byte*)sd.Scan0;
-                    byte* dp = (byte*)dd.Scan0;
-                    int sStride = sd.Stride, dStride = dd.Stride;
-                    for (int y = 0; y < src.Height; y++)
-                    {
-                        byte* srow = sp + y * sStride;
-                        byte* drow = dp + y * dStride;
-                        for (int x = 0; x < src.Width; x++)
-                        {
-                            // BGRA
-                            byte b = srow[x * 4 + 0];
-                            byte g = srow[x * 4 + 1];
-                            byte r = srow[x * 4 + 2];
-                            byte a = srow[x * 4 + 3];
-
-                            // 量子化: 3/3/2bit（0..255を段階化）
-                            // 3bit: 8段階 -> * (255/7), 2bit: 4段階 -> * (255/3)
-                            byte rq = (byte)((r >> 5) * 255 / 7);
-                            byte gq = (byte)((g >> 5) * 255 / 7);
-                            byte bq = (byte)((b >> 6) * 255 / 3);
-
-                            drow[x * 4 + 0] = bq;
-                            drow[x * 4 + 1] = gq;
-                            drow[x * 4 + 2] = rq;
-                            drow[x * 4 + 3] = a; // 透過はそのまま（通常は不使用）
-                        }
-                    }
+                    // Bicubic filters outside the source edge. Mirror edge
+                    // pixels instead of introducing transparent fringes on
+                    // opaque captures; preserve actual source alpha.
+                    edges.SetWrapMode(WrapMode.TileFlipXY);
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.SmoothingMode = SmoothingMode.HighQuality;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(src, new Rectangle(0, 0, width, height),
+                        0, 0, src.Width, src.Height, GraphicsUnit.Pixel, edges);
                 }
+                return dst;
             }
-            finally
-            {
-                src.UnlockBits(sd);
-                dst.UnlockBits(dd);
-            }
-            return dst;
+            catch { dst.Dispose(); throw; }
         }
-
 
         private void InitPaintCache()
         {
-            _statFont              = new Font("Segoe UI", 9, GraphicsUnit.Point);
-            _pausedFont            = new Font("Segoe UI", 12, FontStyle.Bold, GraphicsUnit.Point);
+            _statFont              = UiFont.Create(9f);
+            _pausedFont            = UiFont.Create(12f, FontStyle.Bold);
+            _paintFontCulture = System.Globalization.CultureInfo.CurrentUICulture.Name;
             _statFgBrush           = new SolidBrush(Color.White);
             _statPausedFgBrush     = new SolidBrush(Color.Yellow);
             _statShadowBrush       = new SolidBrush(Color.FromArgb(128, 0, 0, 0));
             _statPausedShadowBrush = new SolidBrush(Color.FromArgb(160, 0, 0, 0));
             _statBgBrush           = new SolidBrush(Color.FromArgb(130, 0, 0, 0));
+        }
+
+        private void EnsureLivePaintFonts()
+        {
+            // This is on the UI paint thread; avoid allocation on ordinary
+            // frame updates and never revive disposed resources during close.
+            if (Volatile.Read(ref _closing) != 0 || _statFont == null || _pausedFont == null || _overlayFont == null) return;
+            string culture = System.Globalization.CultureInfo.CurrentUICulture.Name;
+            if (_paintFontCulture == culture) return;
+            var oldOverlay = _overlayFont;
+            var oldStats = _statFont;
+            var oldPaused = _pausedFont;
+            _overlayFont = UiFont.Create(10f);
+            _statFont = UiFont.Create(9f);
+            _pausedFont = UiFont.Create(12f, FontStyle.Bold);
+            _paintFontCulture = culture;
+            oldOverlay.Dispose();
+            oldStats.Dispose();
+            oldPaused.Dispose();
         }
 
         private void DisposePaintCache()

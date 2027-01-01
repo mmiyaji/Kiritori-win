@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Drawing;
+using System.Drawing.Printing;
 using System.Reflection;
 using System.Windows.Forms;
 
@@ -38,6 +39,8 @@ internal static class AnnotationNewToolsProbe
                     VerifyTextEditorAndEditHistory();
                     VerifyExtendedAnnotationColorsAndHistory();
                     VerifyWholeImageEffectsAndHistory();
+                    VerifyThinImageThumbnail();
+                    VerifyCutWithNoImage();
                     Console.WriteLine("PASS: step numbering, mosaic pixels/history, multiline text export/view scaling, text font/outline rendering/history, editor acceptance, extended colors/history, whole-image effect export/history/viewport");
                 }
                 catch (Exception error)
@@ -128,8 +131,9 @@ internal static class AnnotationNewToolsProbe
             var gray = Enum.Parse(effectType, "Grayscale");
             var clientSize = window.ClientSize;
             var location = window.Location;
-            var step = Call(window, "CreateSpecialAnnotationShape", Kind("Step"), new Point(25, 18));
+            var step = Call(window, "CreateSpecialAnnotationShape", Kind("Step"), new Point(12, 2));
             Set(step, "StepNumber", 1);
+            Set(step, "End", new Point(30, 20));
             Shapes(window).Add(step);
             var effectMenu = Get(window, "_imageEffectMenu") as ToolStripMenuItem;
             Require(effectMenu != null && !String.IsNullOrWhiteSpace(effectMenu.Text) && effectMenu.DropDownItems.Count == 4,
@@ -149,6 +153,7 @@ internal static class AnnotationNewToolsProbe
                     "Effect was not present in the flattened export");
                 Require(export.GetPixel(0, 0).ToArgb() == export.GetPixel(7, 7).ToArgb(),
                     "Mosaic strength did not pixelate the base image");
+                VerifyPrint(window, export, (Bitmap)cache);
             }
             Call(window, "UndoLastAnnotation");
             Require(Get(window, "_wholeImageEffect").ToString() == "None", "Undo did not restore no-effect state");
@@ -200,6 +205,82 @@ internal static class AnnotationNewToolsProbe
             Require(Get(window, "_wholeImageEffect").ToString() == "None" && Get(window, "_processedImageCache") == null,
                 "Replacing the source did not reset effect and dispose cached base");
         }
+    }
+
+    private static void VerifyPrint(Form window, Bitmap export, Bitmap effectedBase)
+    {
+        const string selectedPrinter = "Kiritori offline probe printer";
+        var beganPrinting = false;
+        Func<PrintDialog, DialogResult> selectPrinter = dialog =>
+        {
+            var document = dialog.Document;
+            Require(document != null, "Print dialog did not receive a document");
+            dialog.PrinterSettings.PrinterName = selectedPrinter;
+            document.BeginPrint += (sender, e) =>
+            {
+                // Stop before the print controller opens a printer or spools a job.
+                e.Cancel = true;
+                Require(((PrintDocument)sender).PrinterSettings.PrinterName == selectedPrinter,
+                    "The print document did not receive the selected printer");
+                beganPrinting = true;
+            };
+
+            var bounds = new Rectangle(3, 4, export.Width, export.Height);
+            using (var page = new Bitmap(bounds.Right + 1, bounds.Bottom + 1))
+            using (var graphics = Graphics.FromImage(page))
+            {
+                var args = new PrintPageEventArgs(graphics, bounds, new Rectangle(Point.Empty, page.Size), null);
+                args.HasMorePages = true;
+                typeof(PrintDocument).GetMethod("OnPrintPage", Instance).Invoke(document, new object[] { args });
+                Require(!args.HasMorePages, "A one-image print requested another page");
+                bool foundAnnotation = false;
+                for (int y = 0; y < export.Height; y++)
+                for (int x = 0; x < export.Width; x++)
+                {
+                    int expected = export.GetPixel(x, y).ToArgb();
+                    Require(page.GetPixel(bounds.X + x, bounds.Y + y).ToArgb() == expected,
+                        "Print did not render the flattened export at " + x + "," + y);
+                    if (effectedBase.GetPixel(x, y).ToArgb() != expected) foundAnnotation = true;
+                }
+                Require(foundAnnotation, "The print fixture did not contain visible annotation pixels");
+            }
+            return DialogResult.OK;
+        };
+
+        Call(window, "PrintCurrentImage", selectPrinter);
+        Require(beganPrinting, "Print did not use the document supplied to the dialog");
+        Console.WriteLine("PASS: print renders annotations and mosaic using the selected printer");
+    }
+
+    private static void VerifyThinImageThumbnail()
+    {
+        using (var window = (Form)Activator.CreateInstance(_snapType, new object[] { null }))
+        using (var source = new Bitmap(1000, 1))
+        {
+            var loadMethodType = _snapType.GetMethod("setImageFromBMP").GetParameters()[1].ParameterType;
+            Call(window, "setImageFromBMP", source, Enum.Parse(loadMethodType, "History"));
+            var thumbnail = (Bitmap)Get(window, "thumbnail_image");
+            Require(thumbnail != null && thumbnail.Width == 250 && thumbnail.Height == 1,
+                "A wide, one-pixel-high image did not produce a usable thumbnail");
+            window.Close();
+        }
+        Console.WriteLine("PASS: a wide one-pixel-high image produces a thumbnail");
+    }
+
+    private static void VerifyCutWithNoImage()
+    {
+        using (var window = (Form)Activator.CreateInstance(_snapType, new object[] { null }))
+        {
+            var closing = false;
+            window.FormClosing += (sender, e) => closing = true;
+            window.Show();
+            Call(window, "cutCtrlXToolStripMenuItem_Click", window, EventArgs.Empty);
+            Require(!closing, "The Cut menu attempted to close a snap with no image to copy");
+            var shortcut = (bool)Call(window, "ProcessCmdKey", new Message(), Keys.Control | Keys.X);
+            Require(shortcut && !closing, "Ctrl+X did not handle the shortcut without closing after a failed copy");
+            window.Close();
+        }
+        Console.WriteLine("PASS: Ctrl+X and the Cut menu keep the snap open when there is no image to copy");
     }
 
     private static void VerifyMosaicExportAndHistory()

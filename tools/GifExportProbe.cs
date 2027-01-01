@@ -5,6 +5,8 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Kiritori.Services.Recording;
 
 internal static class GifExportProbe
@@ -28,7 +30,7 @@ internal static class GifExportProbe
                 string existing = Path.Combine(dir, "existing.gif");
                 GifWriter.SaveAnimatedGif(new[] { a, b }, delays, existing, true);
                 byte[] before = File.ReadAllBytes(existing);
-                ExpectFailure(() => GifWriter.SaveAnimatedGif(new[] { a, broken }, delays, existing, true));
+                ExpectFailure(() => GifWriter.SaveAnimatedGifOverwriteConfirmed(new[] { a, broken }, delays, existing, true));
                 if (!File.ReadAllBytes(existing).SequenceEqual(before)) throw new Exception("Failed export replaced original file");
                 string missing = Path.Combine(dir, "incomplete.gif");
                 ExpectFailure(() => GifWriter.SaveAnimatedGif(new[] { a, broken }, delays, missing, true));
@@ -38,14 +40,19 @@ internal static class GifExportProbe
                 using (var held = File.Open(existing, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
                     bool locked = false;
-                    try { GifWriter.SaveAnimatedGif(new[] { b, a }, delays, existing, true); }
+                    try { GifWriter.SaveAnimatedGifOverwriteConfirmed(new[] { b, a }, delays, existing, true); }
                     catch (IOException) { locked = true; }
                     catch (UnauthorizedAccessException) { locked = true; }
                     if (!locked) throw new Exception("Expected replacement of an open file to fail");
                 }
                 if (!File.ReadAllBytes(existing).SequenceEqual(before) || Directory.GetFiles(dir).Length != 1)
                     throw new Exception("Failed publication damaged the original file or left a staged file");
-                GifWriter.SaveAnimatedGif(new[] { b, a }, delays, "existing.gif", true);
+                bool collisionRejected = false;
+                try { GifWriter.SaveAnimatedGif(new[] { b, a }, delays, existing, true); }
+                catch (IOException) { collisionRejected = true; }
+                if (!collisionRejected || !File.ReadAllBytes(existing).SequenceEqual(before))
+                    throw new Exception("Default export clobbered a previous recording");
+                GifWriter.SaveAnimatedGifOverwriteConfirmed(new[] { b, a }, delays, "existing.gif", true);
                 using (var image = new Bitmap("existing.gif"))
                 {
                     if (image.GetFrameCount(FrameDimension.Time) != 2) throw new Exception("Frame count");
@@ -58,8 +65,43 @@ internal static class GifExportProbe
                     if (image.GetPixel(4, 4).R < 180) throw new Exception("Second frame");
                 }
                 if (Directory.GetFiles(dir).Length != 1) throw new Exception("Unexpected extra output");
+
+                // Force two writers to target the same name concurrently while
+                // a pre-existing recording owns that name. The atomic moves
+                // must preserve it and publish both independent sequences.
+                byte[] preserved = File.ReadAllBytes(existing);
+                using (var red = (Bitmap)a.Clone())
+                using (var blue = (Bitmap)b.Clone())
+                {
+                    var gate = new ManualResetEventSlim(false);
+                    var first = Task.Run(() => { gate.Wait(); return GifWriter.SaveAnimatedGifUnique(
+                        new[]{red}, new[]{10}, existing, true, CancellationToken.None); });
+                    var second = Task.Run(() => { gate.Wait(); return GifWriter.SaveAnimatedGifUnique(
+                        new[]{blue}, new[]{10}, existing, true, CancellationToken.None); });
+                    gate.Set();
+                    Task.WaitAll(first,second);
+                    if (first.Result == second.Result || first.Result == existing || second.Result == existing)
+                        throw new Exception("Concurrent auto-save names did not diverge");
+                    if (!File.ReadAllBytes(existing).SequenceEqual(preserved)) throw new Exception("Auto-save clobbered existing file");
+                    using (var image = new Bitmap(first.Result))
+                        if (image.GetPixel(4,4).R < 180) throw new Exception("Red recording lost");
+                    using (var image = new Bitmap(second.Result))
+                        if (image.GetPixel(4,4).B < 180) throw new Exception("Blue recording lost");
+                    gate.Dispose();
+                }
+                using (var cancellation = new CancellationTokenSource())
+                {
+                    cancellation.Cancel();
+                    bool canceled = false;
+                    try { GifWriter.SaveAnimatedGifUnique(new[]{a}, new[]{10},
+                            Path.Combine(dir,"cancel.gif"), true,cancellation.Token); }
+                    catch (OperationCanceledException) { canceled = true; }
+                    if (!canceled || File.Exists(Path.Combine(dir,"cancel.gif")))
+                        throw new Exception("Canceled output published");
+                }
+                if (Directory.GetFiles(dir).Length != 3) throw new Exception("Unexpected staging output after collisions/cancel");
             }
-            Console.WriteLine("PASS: failed new and existing exports, cleanup, relative export, two-frame round trip, frame delays and loop");
+            Console.WriteLine("PASS: atomic no-clobber, explicit replacement, concurrent unique saves, cancellation, cleanup and round trip");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }

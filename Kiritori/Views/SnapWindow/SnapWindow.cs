@@ -52,17 +52,21 @@ namespace Kiritori
 
         // オーバーレイ
         private string _overlayText = null;
-        private DateTime _overlayStart;
-        private readonly int _overlayDurationMs = 2000;
-        private readonly int _overlayFadeMs = 300;
+        private SnapNoticeKind _overlayKind = SnapNoticeKind.Info;
         private readonly Timer _overlayTimer;
-        private Font _overlayFont = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Point);
+        private Font _overlayFont;
+        private readonly ToolTip _noticeTip;
+        private Control _noticeFallbackOwner;
+        private bool _overlayForced;
+        private bool _noticeFallbackPending;
+        private int _noticeGeneration;
         // private int _dpi = 96;
 
         // 画像・ズーム関連
         private Image _originalImage;
         private Point _originalLocation;
         private float _scale = 1f;
+        private bool _hasCompletedInitialShow;
         private int _zoomStep = 0;
         private const float STEP_LINEAR = 0.10f;
         private const float MIN_SCALE = 0.10f;
@@ -71,15 +75,13 @@ namespace Kiritori
         private bool _smoothZoomEnabled = true;
         private System.Windows.Forms.Timer _zoomAnimTimer;
         private bool _isZoomAnimating;
-        private float _animFromScale;
         private float _animToScale;
-        private int _animDurationMs = 80;   // 120～180ms 推奨
-        private DateTime _animStartUtc;
+        private readonly SnapZoomMotion _zoomMotion = new SnapZoomMotion();
         private const int INPUT_BURST_MS = 180; // この時間内の連打は同一バースト扱い
         private const int MAX_PENDING_STEPS = 6;   // 現在表示位置から“先行できる”最大ステップ
         private const int MIN_ANIM_MS = 80;  // どんなに短くてもこの時間
         private const int MAX_ANIM_MS = 220; // どんなに長くてもこの時間
-        private DateTime _lastZoomInputUtc;          // 最終ズーム入力時刻
+        private double _lastZoomInputMs = double.NegativeInfinity; // monotonic
 
 
         // サムネイル
@@ -88,13 +90,10 @@ namespace Kiritori
         public Bitmap thumbnail_image;
 
         // クローズボタン
-        private const int MIN_WIDTH = 100;
-        private const int MIN_HEIGHT = 50;
-        private readonly Dictionary<int, (Bitmap normal, Bitmap hover)> _closeIconCache
-            = new Dictionary<int, (Bitmap normal, Bitmap hover)>();
         private bool _hoverWindow = false;
-        private bool _hoverClose = false;
-        private Rectangle _closeBtnRect = Rectangle.Empty;
+        private HoverAction _hoverAction;
+        private HoverAction _pressedHoverAction;
+        private ToolTip _hoverActionTip;
 
         // ドロップシャドウ
         private const int CS_DROPSHADOW = 0x00020000;
@@ -110,13 +109,10 @@ namespace Kiritori
 
         // リサイズ用
         private const int GRIP_PX = 18;
-        private int _lastPaintTick;
         private ResizeAnchor _anchor = ResizeAnchor.None;
         private Point _startLocation; // フォームの開始位置
         private bool _isResizeInteractive;
         private bool _resizeHooksSet;
-        private Timer _resizeCommitTimer;   // 一瞬手を離しただけでも高品質確定へ
-        private int _resizeCommitDelayMs = 120;
 
         // PictureBox に渡す「非アニメ・静止」複製（ImageAnimator回避用）
         private Bitmap _originalStill;
@@ -155,67 +151,114 @@ namespace Kiritori
 
             ReadSettingsIntoFieldsWithFallback();
 
-            _overlayTimer = new Timer { Interval = 33 };
-            _overlayTimer.Tick += (s, e) =>
-            {
-                if (_overlayText == null) { _overlayTimer.Stop(); return; }
-                if ((DateTime.Now - _overlayStart).TotalMilliseconds > _overlayDurationMs)
-                {
-                    _overlayText = null;
-                    pictureBox1.Invalidate();
-                    _overlayTimer.Stop();
-                    return;
-                }
-                pictureBox1.Invalidate(new Rectangle(
-                    pictureBox1.ClientSize.Width - 300,
-                    pictureBox1.ClientSize.Height - 120, 300, 120));
-            };
-
             InitializeComponent();
-            this.MinimumSize = new Size(MIN_WIDTH, MIN_HEIGHT);
+            UiFont.Bind(this, 10f);
+            UiFont.Bind(rightContextMenuStrip, 10f);
+            _overlayFont = UiFont.Create(10f);
+            _noticeTip = new ToolTip(components) { ShowAlways = true };
+            _overlayTimer = new Timer(components) { Interval = 2000 };
+            _overlayTimer.Tick += (s, e) => ClearNotice();
+            // SnapWindow is an image viewport in physical pixels, not a settings
+            // dialog. A one-pixel capture must not be expanded to fit its chrome.
+            this.AutoScaleMode = AutoScaleMode.None;
+            this.MinimumSize = new Size(1, 1);
             Localizer.Apply(this);
             ApplyAllContextMenusLocalization();
 
             _cultureChangedHandler = () =>
             {
-                if (this.IsDisposed) return;
+                if (this.IsDisposed || this.Disposing) return;
+                UiFont.RefreshTree(this);
+                UiFont.RefreshTree(rightContextMenuStrip);
+                UiFont.RefreshTree(_textSelectionContextMenu);
+                var oldNoticeFont = _overlayFont;
+                _overlayFont = UiFont.Create(10f);
+                oldNoticeFont?.Dispose();
+                ClearNotice();
                 Localizer.Apply(this);
                 ApplyAllContextMenusLocalization();
                 ApplyAnnotationPaletteLocalization();
                 ApplyImageEffectMenuLocalization();
+                RefreshTextSelectionMenu();
             };
             SR.CultureChanged += _cultureChangedHandler;
 
             // フォーム
             this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
 
-            // PictureBox（反射）
-            var pi = typeof(PictureBox).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-            if (pi != null) pi.SetValue(pictureBox1, true, null);
+            // SnapViewportPictureBox supplies double buffering and interpolation before image paint.
 
             ApplyUiFromFields();
             HookSettingsChanged();
             InitializeResizePreviewPipeline();
             InitializeAnnotationFeature();
+            InitializeTextSelection();
+            InitializeWindowShortcutMenus();
+            VisibleChanged += (_, __) => { if (!Visible) SuspendHiddenViewportWork(); };
+            Resize += (_, __) => { if (WindowState == FormWindowState.Minimized) SuspendHiddenViewportWork(); };
 
             this.pictureBox1.Paint += PictureBox1_Paint;
 
             this.DoubleBuffered = true;
-            this.AutoScaleMode = AutoScaleMode.Dpi;
-            this.AutoScaleDimensions = new System.Drawing.SizeF(96F, 96F);
             this.AllowDrop = true;
             this.DragEnter += SnapWindow_DragEnter;
             this.DragDrop += SnapWindow_DragDrop;
             _originalLocation = this.Location;
         }
 
+        // Native WinForms/Win32 can enlarge a very narrow borderless window
+        // during its first Show(), even when ClientSize was set beforehand.
+        // Reassert only the initial image viewport after that synchronous
+        // transition; later hide/show cycles must preserve manual resize.
+        protected override void SetVisibleCore(bool value)
+        {
+            bool firstShow = value && !_hasCompletedInitialShow;
+            if (firstShow) _hasCompletedInitialShow = true;
+
+            base.SetVisibleCore(value);
+
+            if (!firstShow) return;
+            if (!Visible)
+            {
+                // A cancelled initial show can be retried.
+                _hasCompletedInitialShow = false;
+                return;
+            }
+            if (!CanChangeZoom || WindowState != FormWindowState.Normal) return;
+            var source = GetEffectedBaseImage();
+            if (source == null) return;
+            Size viewport = CalculateZoomViewport(source.Size, _scale);
+            if (ClientSize != viewport) ClientSize = viewport;
+        }
+
         private void SnapWindow_Load(object sender, EventArgs e)
         {
-            this.pictureBox1.MouseMove += PictureBox1_MouseMove_Icon;
-            this.pictureBox1.MouseClick += PictureBox1_MouseClick_Icon;
-            this.pictureBox1.MouseEnter += delegate { _hoverWindow = true; pictureBox1.Invalidate(); };
-            this.pictureBox1.MouseLeave += delegate { _hoverWindow = false; _hoverClose = false; pictureBox1.Invalidate(); };
-            this.ClientSizeChanged += (_, __) => pictureBox1.Size = this.ClientSize;
+            _hoverActionTip = new ToolTip(components) { InitialDelay = 650, ReshowDelay = 300, AutoPopDelay = 5000 };
+            this.pictureBox1.MouseEnter += delegate
+            {
+                _hoverWindow = true;
+                EnsureWarningFits();
+                pictureBox1.Invalidate();
+            };
+            this.pictureBox1.MouseLeave += delegate
+            {
+                _hoverWindow = false;
+                ResetHoverAction();
+            };
+            this.pictureBox1.ClientSizeChanged += (_, __) =>
+            {
+                ResetHoverAction();
+                EnsureWarningFits();
+            };
+            this.DpiChanged += (_, __) =>
+            {
+                ReleaseResizePreviewCache(restoreSource: true);
+                CancelPendingResizeCommit();
+                ResetHoverAction();
+                EnsureWarningFits();
+            };
+            rightContextMenuStrip.Opened += (_, __) => ResetHoverAction();
+            rightContextMenuStrip.Closed += (_, __) => ResetHoverAction();
 
             this.pictureBox1.MouseDown += pictureBox1_MouseDown;
             this.pictureBox1.MouseMove += pictureBox1_MouseMove;
@@ -230,8 +273,24 @@ namespace Kiritori
         {
             CurrentLoadMethod = m;
         }
+        private bool CanOutputAnnotationGesture(bool allowInlineCommit = true)
+        {
+            if (!_annotationDragging && (allowInlineCommit || _inlineTextEditor == null)) return true;
+            // The visible in-progress image is not a committed document. Output
+            // must not omit a newly drawn mask or export an uncommitted edit.
+            if (!InvokeRequired && !IsDisposed && !Disposing)
+                ShowAnnotationFeedback(_annotationDragging
+                    ? SR.T("Annotation.FinishGestureFirst", "Finish drawing first.")
+                    : SR.T("Annotation.FinishTextFirst", "Finish editing the text first."));
+            return false;
+        }
+
         internal Bitmap GetCurrentBitmapClone()
         {
+            if (!CanOutputAnnotationGesture()) return null;
+            // All explicit bitmap output paths use the same committed composition.
+            // Never export a partially composed IME string.
+            if (_inlineTextEditor != null && (InvokeRequired || !CommitInlineText())) return null;
             var src = GetEffectedBaseImage();
             if (src == null) return null;
             return CloneCurrentBitmapWithAnnotations(src);
@@ -256,6 +315,7 @@ namespace Kiritori
         {
             var display = pictureBox1?.Image;
             if (display == null) return;
+            if (ReferenceEquals(display, _resizePreviewCache)) { ReleaseResizePreviewCache(false); return; }
             if (ReferenceEquals(display, _originalImage) || ReferenceEquals(display, _originalStill) ||
                 ReferenceEquals(display, _processedImageCache)) return;
 
@@ -265,6 +325,20 @@ namespace Kiritori
 
         private void ResetImageState()
         {
+            CancelPendingResizeCommit();
+            if (pictureBox1 is SnapViewportPictureBox viewport)
+            {
+                ReleaseResizePreviewCache(restoreSource: false);
+                if (_isResizeInteractive)
+                {
+                    _isResizeInteractive = _isResizing = false;
+                    _anchor = ResizeAnchor.None;
+                    _imgAspect = null;
+                    viewport.SetInteractiveScaling(false);
+                    if (viewport.Capture) viewport.Capture = false;
+                }
+            }
+            EndTextSelection();
             DisposeDisplayImageIfOwned();
             if (pictureBox1 != null)
                 pictureBox1.Image = null;
@@ -297,6 +371,7 @@ namespace Kiritori
         {
             if (_runtimeResourcesDisposed) return;
             _runtimeResourcesDisposed = true;
+            WindowShortcutMap.CommittedChanged -= RefreshWindowShortcutMenus;
 
             if (_settingsHandler != null)
             {
@@ -312,18 +387,13 @@ namespace Kiritori
 
             try { _overlayTimer?.Stop(); } catch { }
             try { _zoomAnimTimer?.Stop(); } catch { }
-            try { _resizeCommitTimer?.Stop(); } catch { }
 
             DisposeAnnotationPalette();
             DisposeExtendedAnnotationResources();
             ResetImageState();
 
-            foreach (var pair in _closeIconCache.Values)
-            {
-                try { pair.normal?.Dispose(); } catch { }
-                try { pair.hover?.Dispose(); } catch { }
-            }
-            _closeIconCache.Clear();
+            _hoverActionTip?.Dispose();
+            _hoverActionTip = null;
 
             try { _overlayFont?.Dispose(); } catch { }
             _overlayFont = null;

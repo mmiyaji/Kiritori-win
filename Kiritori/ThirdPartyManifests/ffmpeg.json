@@ -1,20 +1,70 @@
 {
   "id": "ffmpeg",
-  "displayName": "FFmpeg",
-  "version": "8.0.3",
-  "kind": "assembly",
+  "displayName": "FFmpeg (Kiritori)",
+  "version": "9.1.0",
+  "kind": "tool",
   "download": {
-    "url": "https://github.com/mmiyaji/Kiritori-win/releases/download/v1.4.0/ffmpeg-8.0.3.zip",
-    "sha256": "F1A5A4005687A18FAB9ACF830725EE9EA02EACBFFDEB7EDC7DEA3794AE762026",
-    "size": 62681277
+    "url": "https://github.com/mmiyaji/Kiritori-win/releases/download/ffmpeg-9.1.0-r1/ffmpeg-9.1.0-r1-win-x64.zip",
+    "sha256": "E4DF6203D96156A0D1197D89297E50837548328A9263246882397BB901D1439E",
+    "size": 2102095
   },
   "install": {
-    "targetDir": "bin/ffmpeg/8.0.3",
+    "targetDir": "bin/ffmpeg",
     "files": [
       "ffmpeg.exe",
       "LICENSE.txt"
+    ],
+    "fileSha256": {
+      "ffmpeg.exe": "E83C24B15471D59DB768837B8C80FDCAFED39E50AACFA0153D6A4B211527F0B6",
+      "LICENSE.txt": "8CEB4B9EE5ADEDDE47B31E975C1D90C73AD27B6B165A1DCD80C7C545EB65B903"
+    },
+    "fileSizes": {
+      "ffmpeg.exe": 5317632,
+      "LICENSE.txt": 35147
+    }
+  },
+  "description": "Minimal Windows x64 MP4/GIF recording tool built from verified upstream source. Local raw video only; network disabled.",
+  "requires": {
+    "osMin": "10.0.17763",
+    "appMin": "1.8.0",
+    "architecture": "x64",
+    "encoders": [
+      "libx264",
+      "gif"
+    ],
+    "networkDisabled": true,
+    "protocols": [
+      "file",
+      "pipe"
+    ],
+    "demuxers": [
+      "rawvideo"
+    ],
+    "decoders": [
+      "rawvideo"
     ]
   },
-  "description": "FFmpeg is a free software project that produces libraries and programs for handling multimedia data.",
-  "requires": { "osMin": "10.0.17763" }
+  "upstreamBuild": "9.1",
+  "packageRevision": 1,
+  "license": "GPL-3.0-or-later",
+  "source": {
+    "url": "https://github.com/mmiyaji/Kiritori-win/releases/download/ffmpeg-9.1.0-r1/ffmpeg-9.1.0-r1-source.tar.xz",
+    "sha256": "F80606622FCF7A913086656DFFA3465789DC8892D981466DC40C2DDAB35E39C2",
+    "size": 13375288
+  },
+  "verification": {
+    "download": {
+      "url": "https://github.com/mmiyaji/Kiritori-win/releases/download/ffmpeg-9.1.0-r1/ffmpeg-9.1.0-r1-verifier-win-x64.zip",
+      "sha256": "F1AB6EDD630CBBB0E4808C255061978D11DDCB3C49E1599A1244B0713FE75F3E",
+      "size": 2746080
+    },
+    "fileSha256": {
+      "ffmpeg.exe": "4ACD060AC88686F36FE85D2604242BC64625D43E19922DE607AB701C57A2F0C4",
+      "LICENSE.txt": "8CEB4B9EE5ADEDDE47B31E975C1D90C73AD27B6B165A1DCD80C7C545EB65B903"
+    },
+    "fileSizes": {
+      "ffmpeg.exe": 7220224,
+      "LICENSE.txt": 35147
+    }
+  }
 }

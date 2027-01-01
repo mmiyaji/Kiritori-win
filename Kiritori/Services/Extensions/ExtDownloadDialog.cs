@@ -1,7 +1,5 @@
-﻿using System;
+using System;
 using System.Diagnostics;
-using System.IO;
-using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -12,46 +10,53 @@ namespace Kiritori.Services.Extensions
 {
     internal sealed class ExtDownloadDialog : Form
     {
-        private readonly ExtensionManifest _manifest;
-        private readonly System.Threading.CancellationTokenSource _cts = new System.Threading.CancellationTokenSource();
+        private readonly string _name, _version;
+        private readonly Func<IProgress<ExtensionsManager.DownloadProgress>, CancellationToken, Task<string>> _install;
+        private CancellationTokenSource _cts;
+        private bool _working;
+        private bool _cancelRequested;
 
         private Label _lblTitle;
         private Label _lblStatus;
         private ProgressBar _bar;
         private Button _btnCancel;
 
-        private ExtDownloadDialog(ExtensionManifest manifest)
+        private ExtDownloadDialog(ExtensionManifest manifest) :
+            this(manifest?.DisplayName ?? manifest?.Id ?? throw new ArgumentNullException(nameof(manifest)),
+                manifest.DisplayVersion, (progress, ct) => ExtensionsManager.InstallAsync(manifest, progress, ct))
+        { }
+
+        private ExtDownloadDialog(string name, string version,
+            Func<IProgress<ExtensionsManager.DownloadProgress>, CancellationToken, Task<string>> install)
         {
-            _manifest = manifest ?? throw new ArgumentNullException(nameof(manifest));
+            _name = name;
+            _version = version;
+            _install = install ?? throw new ArgumentNullException(nameof(install));
             InitializeComponent();
+            UiFont.Bind(this, 9f);
         }
 
         public static bool Run(IWin32Window owner, ExtensionManifest manifest)
         {
             if (manifest == null) throw new ArgumentNullException(nameof(manifest));
 
-            // --- 事前確認ダイアログ（サイズ表示つき） ---
-            var sizeBytes = manifest.Download?.Size ?? 0L;
-            var sizeText = sizeBytes > 0
-                ? FormatBytes(sizeBytes)
-                : SR.T("Extensions.InstallDialog.SizeUnknown", "Unknown");
+            return RunPinned(owner, manifest.DisplayName ?? manifest.Id ?? "(unknown)", manifest.DisplayVersion,
+                manifest.Download?.Size ?? 0L, manifest.Download?.Url ?? "-", manifest.Download?.Sha256,
+                (progress, ct) => ExtensionsManager.InstallAsync(manifest, progress, ct));
+        }
 
-            var name = manifest.DisplayName ?? manifest.Id ?? "(unknown)";
-            var ver = manifest.Version ?? "-";
-            var url = manifest.Download?.Url ?? "-";
-            var sha = manifest.Download?.Sha256;
-            var shaShort = (!string.IsNullOrEmpty(sha) && sha.Length >= 8) ? sha.Substring(0, 8) : "-";
-
-            var title = SR.T("Extensions.InstallDialog.ConfirmTitle", "Install Extension");
-            var body = string.Format(
+        internal static bool RunPinned(IWin32Window owner, string name, string version, long size,
+            string url, string sha, Func<IProgress<ExtensionsManager.DownloadProgress>, CancellationToken, Task<string>> install)
+        {
+            string sizeText = FormatBytes(size);
+            string shaShort = !string.IsNullOrEmpty(sha) && sha.Length >= 8 ? sha.Substring(0, 8) : "-";
+            string title = SR.T("Extensions.InstallDialog.ConfirmTitle", "Install Extension");
+            string body = SR.F("Extensions.InstallDialog.ConfirmDetails",
                 "Install \"{0}\" ({1})?\r\nDownload size: {2}\r\nSource: {3}\r\nSHA-256: {4}",
-                name, ver, sizeText, url, shaShort);
-
-            var btn = MessageBox.Show(owner, body, title, MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
-            if (btn != DialogResult.OK) return false;
-
-            // --- 既存のダイアログを開いてダウンロード実行 ---
-            using (var dlg = new ExtDownloadDialog(manifest))
+                name, version, sizeText, url, shaShort);
+            if (MessageBox.Show(owner, body, title, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
+                return false;
+            using (var dlg = new ExtDownloadDialog(name, version, install))
             {
                 dlg.StartPosition = FormStartPosition.CenterParent;
                 dlg.Shown += async (s, e) => await dlg.DoWorkAsync();
@@ -72,7 +77,7 @@ namespace Kiritori.Services.Extensions
             _lblTitle = new Label
             {
                 AutoSize = false,
-                Text = $"{_manifest.DisplayName ?? _manifest.Id}  ({_manifest.Version})",
+                Text = $"{_name}  ({_version})",
                 Dock = DockStyle.Top,
                 Height = 26
             };
@@ -87,7 +92,8 @@ namespace Kiritori.Services.Extensions
 
             _bar = new ProgressBar
             {
-                Style = ProgressBarStyle.Continuous,
+                Style = ProgressBarStyle.Marquee,
+                MarqueeAnimationSpeed = 30,
                 Dock = DockStyle.Top,
                 Height = 28,
                 Minimum = 0,
@@ -101,7 +107,7 @@ namespace Kiritori.Services.Extensions
                 Dock = DockStyle.Bottom,
                 Height = 32
             };
-            _btnCancel.Click += (s, e) => _cts.Cancel();
+            _btnCancel.Click += (s, e) => RequestCancel();
 
             var pad = new Padding(16, 12, 16, 12);
             var panel = new Panel { Dock = DockStyle.Fill, Padding = pad };
@@ -113,75 +119,136 @@ namespace Kiritori.Services.Extensions
             this.Controls.Add(panel);
         }
 
-        private Task DoWorkAsync()
+        private async Task DoWorkAsync()
         {
-            return Task.Run(async () =>
+            if (_working || IsDisposed || Disposing) return;
+            _working = true;
+            var cts = new CancellationTokenSource();
+            _cts = cts;
+            var result = DialogResult.Abort;
+            Exception failure = null;
+            try
             {
-                try
-                {
-                    UpdateStatus(SR.T("Extensions.InstallDialog.StartingDownload", "Starting download..."));
-                    var sw = Stopwatch.StartNew();
+                _lblStatus.Text = SR.T("Extensions.InstallDialog.StartingDownload", "Starting download...");
+                var sw = Stopwatch.StartNew();
+                // Progress captures the UI synchronization context; the manager
+                // already runs its complete transaction off the UI thread.
+                var progress = new Progress<ExtensionsManager.DownloadProgress>(UpdateProgress);
+                var targetDir = await _install(progress, cts.Token);
+                Log.Info($"Install finished: {_name} -> {targetDir} ({sw.ElapsedMilliseconds}ms)", "Extensions");
+                result = DialogResult.OK; // A committed activation stays successful even if cancel arrived late.
+            }
+            catch (OperationCanceledException)
+            {
+                Log.Warn($"Install canceled: {_name}", "Extensions");
+                result = DialogResult.Cancel;
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Install failed: {_name} ({ex.Message})", "Extensions");
+                failure = ex;
+            }
+            finally
+            {
+                // Dispose only after the transaction and its callbacks have ended.
+                _working = false;
+                _cts = null;
+                cts.Dispose();
+            }
 
-                    var progress = new Progress<ExtensionsManager.DownloadProgress>(
-                        p =>
-                        {
-                            if (p.Stage != null) UpdateStatus(p.Stage);
-                            if (p.Percent >= 0) UpdatePercent(p.Percent);
-                        });
-
-                    var targetDir = await ExtensionsManager.InstallAsync(_manifest, progress, _cts.Token);
-
-                    sw.Stop();
-                    Log.Info($"Install finished: {_manifest.Id} -> {targetDir} ({sw.ElapsedMilliseconds}ms)", "Extensions");
-
-                    this.SafeInvoke(() => { this.DialogResult = DialogResult.OK; this.Close(); });
-                }
-                catch (OperationCanceledException)
-                {
-                    Log.Warn($"Install canceled: {_manifest.Id}", "Extensions");
-                    this.SafeInvoke(() => { this.DialogResult = DialogResult.Cancel; this.Close(); });
-                }
-                catch (Exception ex)
-                {
-                    Log.Error($"Install failed: {_manifest.Id} ({ex.Message})", "Extensions");
-                    this.SafeInvoke(() =>
-                    {
-                        MessageBox.Show(this, SR.T("Extensions.InstallDialog.InstallFailed", "Installation failed:") + "\n" + ex.Message, "Kiritori Extensions",
-                            MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        this.DialogResult = DialogResult.Abort;
-                        this.Close();
-                    });
-                }
-            });
+            if (IsDisposed || Disposing) return;
+            _btnCancel.Enabled = false;
+            if (failure != null)
+                MessageBox.Show(this, SR.T("Extensions.InstallDialog.InstallFailed", "Installation failed") + "\n" + failure.Message,
+                    SR.T("Extensions.InstallDialog.Title", "Install Extension"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            DialogResult = result;
+            Close();
         }
 
-        private void UpdateStatus(string text)
+        private void UpdateProgress(ExtensionsManager.DownloadProgress progress)
         {
-            this.SafeInvoke(() => _lblStatus.Text = text);
+            if (!_working || _cancelRequested || IsDisposed || Disposing) return;
+            bool downloading = progress.Phase == "download";
+            if (downloading)
+            {
+                _lblStatus.Text = progress.TotalBytes > 0
+                    ? SR.F("Extensions.InstallDialog.DownloadAmount", "Downloading… {0} / {1}", FormatBytes(progress.BytesReceived), FormatBytes(progress.TotalBytes))
+                    : SR.T("Extensions.InstallDialog.Downloading", "Downloading...");
+                if (progress.Percent >= 0)
+                {
+                    _bar.Style = ProgressBarStyle.Continuous;
+                    _bar.Value = Math.Min(100, Math.Max(0, progress.Percent));
+                }
+                else _bar.Style = ProgressBarStyle.Marquee;
+                return;
+            }
+
+            // Verifying, extracting and activating do not report meaningful byte progress.
+            _bar.Style = ProgressBarStyle.Marquee;
+            switch (progress.Phase)
+            {
+                case "verify": _lblStatus.Text = SR.T("Extensions.InstallDialog.Verifying", "Verifying..."); break;
+                case "extract": _lblStatus.Text = SR.T("Extensions.InstallDialog.Extracting", "Extracting..."); break;
+                case "activate": _lblStatus.Text = SR.T("Extensions.InstallDialog.Activating", "Activating..."); break;
+                default: if (progress.Stage != null) _lblStatus.Text = progress.Stage; break;
+            }
         }
-        private void UpdatePercent(int percent)
+
+        private void RequestCancel()
         {
-            if (percent < 0) percent = 0; if (percent > 100) percent = 100;
-            this.SafeInvoke(() => _bar.Value = percent);
+            if (!_working || _cancelRequested) return;
+            _cancelRequested = true;
+            if (!IsDisposed && !Disposing)
+            {
+                var cancelling = SR.T("Extensions.InstallDialog.Cancelling", "Cancelling...");
+                _btnCancel.Text = cancelling;
+                _btnCancel.Enabled = false;
+                _lblStatus.Text = cancelling;
+                _bar.Style = ProgressBarStyle.Marquee;
+            }
+            CancelToken();
         }
-        private static string FormatBytes(long bytes)
+
+        private void CancelToken()
+        {
+            try { _cts?.Cancel(); }
+            catch (AggregateException ex) { Log.Warn("Cancellation callback failed: " + ex.Message, "Extensions"); }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // Alt+F4 and owner shutdown must not dispose the token or dismiss
+            // a modal download before cancellation/activation has settled.
+            if (_working)
+            {
+                RequestCancel();
+                e.Cancel = true;
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            // An exceptional owner disposal may bypass OnFormClosing. Let
+            // the async worker own the CTS until its awaited operation ends.
+            if (disposing && _working && !_cancelRequested)
+            {
+                _cancelRequested = true;
+                CancelToken();
+            }
+            base.Dispose(disposing);
+        }
+
+        internal static string FormatBytes(long bytes)
         {
             const long K = 1024, M = K * 1024, G = M * 1024;
             if (bytes >= G) return (bytes / (double)G).ToString("0.0") + " GiB";
             if (bytes >= M) return (bytes / (double)M).ToString("0.0") + " MiB";
             if (bytes >= K) return (bytes / (double)K).ToString("0.0") + " KiB";
-            if (bytes > 0)  return bytes + " B";
+            if (bytes >= 0) return bytes + " B";
             return SR.T("Extensions.InstallDialog.SizeUnknown", "Unknown");
         }
     }
 
-    internal static class ControlInvokeExtensions
-    {
-        public static void SafeInvoke(this Control c, Action a)
-        {
-            if (c.IsDisposed) return;
-            if (c.InvokeRequired) c.BeginInvoke(a);
-            else a();
-        }
-    }
 }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
@@ -83,21 +83,64 @@ namespace Kiritori
 
             public static Rectangle ImageRectToClientRect(Rectangle displayRect, Size sourceSize, Rectangle imageRect)
             {
-                int x = displayRect.X + (int)Math.Round((double)imageRect.X * displayRect.Width / Math.Max(1, sourceSize.Width));
-                int y = displayRect.Y + (int)Math.Round((double)imageRect.Y * displayRect.Height / Math.Max(1, sourceSize.Height));
-                int width = Math.Max(1, (int)Math.Round((double)imageRect.Width * displayRect.Width / Math.Max(1, sourceSize.Width)));
-                int height = Math.Max(1, (int)Math.Round((double)imageRect.Height * displayRect.Height / Math.Max(1, sourceSize.Height)));
-                return new Rectangle(x, y, width, height);
+                // Round both edges, not width independently, so visible
+                // handles stay on the transformed source-space boundaries.
+                var leftTop = ImagePointToClientPoint(displayRect, sourceSize, imageRect.Location);
+                var rightBottom = ImagePointToClientPoint(displayRect, sourceSize,
+                    new Point(imageRect.Right, imageRect.Bottom));
+                return new Rectangle(leftTop.X, leftTop.Y, Math.Max(1, rightBottom.X - leftTop.X),
+                    Math.Max(1, rightBottom.Y - leftTop.Y));
             }
+
+            public static PointF ImagePointToClientPointF(Rectangle displayRect, Size sourceSize, PointF point)
+                => new PointF(displayRect.Left + point.X * displayRect.Width / Math.Max(1, sourceSize.Width),
+                    displayRect.Top + point.Y * displayRect.Height / Math.Max(1, sourceSize.Height));
+
+            public static int ScaleUiRadius(int logicalRadius, int dpi)
+                => Math.Max(1, (int)Math.Round(logicalRadius * (dpi > 0 ? dpi : 96) / 96d));
         }
 
         private static class AnnotationShapeHitTester
         {
-            public static AnnotationHandle HitTest(AnnotationShape shape, Point imagePoint, int arrowHandleRadius, int rectangleHandleRadius)
+            public static AnnotationHandle HitTest(AnnotationShape shape, Point clientPoint,
+                Rectangle displayRect, Size sourceSize, int handleRadius)
             {
-                return shape.Kind == AnnotationShapeKind.Arrow
-                    ? HitTestArrow(shape, imagePoint, arrowHandleRadius)
-                    : HitTestRectangle(shape.Bounds, imagePoint, rectangleHandleRadius);
+                // Hit testing uses the real pointer in client pixels. A round
+                // trip through integer source pixels is inaccurate at high zoom.
+                if (shape.Kind == AnnotationShapeKind.Arrow)
+                    return HitTestArrow(shape, clientPoint, displayRect, sourceSize, handleRadius);
+
+                if (IsStrokeKind(shape.Kind))
+                    return HitTestStroke(shape, clientPoint, displayRect, sourceSize, handleRadius);
+
+                var rect = AnnotationDisplayGeometry.ImageRectToClientRect(displayRect, sourceSize, shape.Bounds);
+                var hit = HitTestRectangle(rect, clientPoint, handleRadius);
+                if (shape.Kind != AnnotationShapeKind.Ellipse || (hit != AnnotationHandle.Move && hit != AnnotationHandle.None))
+                    return hit;
+                return HitTestEllipseBody(shape, clientPoint, displayRect, sourceSize, handleRadius);
+            }
+
+            public static AnnotationHandle HitTestUnselected(AnnotationShape shape, Point clientPoint,
+                Rectangle displayRect, Size sourceSize, int handleRadius)
+            {
+                // The bounding-box ellipse handles are visible only when selected.
+                // Other existing tools retain their original hit behavior.
+                return shape.Kind == AnnotationShapeKind.Ellipse
+                    ? HitTestEllipseBody(shape, clientPoint, displayRect, sourceSize, handleRadius)
+                    : HitTest(shape, clientPoint, displayRect, sourceSize, handleRadius);
+            }
+
+            private static AnnotationHandle HitTestEllipseBody(AnnotationShape shape, Point clientPoint,
+                Rectangle displayRect, Size sourceSize, int handleRadius)
+            {
+                var rect = AnnotationDisplayGeometry.ImageRectToClientRect(displayRect, sourceSize, shape.Bounds);
+                // Ellipse body follows the actual curved silhouette rather than
+                // capturing large empty areas in the corners of its box.
+                double radiusX = rect.Width / 2d + Math.Max(2, shape.StrokeWidth) * displayRect.Width / (2d * sourceSize.Width) + handleRadius / 3d;
+                double radiusY = rect.Height / 2d + Math.Max(2, shape.StrokeWidth) * displayRect.Height / (2d * sourceSize.Height) + handleRadius / 3d;
+                double dx = (clientPoint.X - rect.Left - rect.Width / 2d) / radiusX;
+                double dy = (clientPoint.Y - rect.Top - rect.Height / 2d) / radiusY;
+                return dx * dx + dy * dy <= 1d ? AnnotationHandle.Move : AnnotationHandle.None;
             }
 
             public static Dictionary<AnnotationHandle, Rectangle> GetRectangleHandleRects(Rectangle rect, int radius)
@@ -117,21 +160,106 @@ namespace Kiritori
                 };
             }
 
-            private static AnnotationHandle HitTestArrow(AnnotationShape shape, Point imagePoint, int handleRadius)
+            private static AnnotationHandle HitTestStroke(AnnotationShape shape, Point point,
+                Rectangle viewport, Size sourceSize, int handleRadius)
             {
-                if (AnnotationGeometry.GetHandleRect(shape.Start, handleRadius).Contains(imagePoint)) return AnnotationHandle.ArrowStart;
-                if (AnnotationGeometry.GetHandleRect(shape.End, handleRadius).Contains(imagePoint)) return AnnotationHandle.ArrowEnd;
-                return AnnotationGeometry.IsPointNearSegment(imagePoint, shape.Start, shape.End, 100) ? AnnotationHandle.Move : AnnotationHandle.None;
+                if (shape.StrokePoints == null || shape.StrokePoints.Count == 0) return AnnotationHandle.None;
+                double sx = viewport.Width / (double)Math.Max(1, sourceSize.Width);
+                double sy = viewport.Height / (double)Math.Max(1, sourceSize.Height);
+                double radius = Math.Max(2, shape.StrokeWidth) / 2d;
+                // Conservative hit tolerance for the transformed stroke and round caps.
+                var tolerance = Math.Max(handleRadius, radius * Math.Max(sx, sy) + handleRadius * 0.3);
+                var box = AnnotationDisplayGeometry.ImageRectToClientRect(viewport, sourceSize, shape.Bounds);
+                box.Inflate((int)Math.Ceiling(tolerance), (int)Math.Ceiling(tolerance));
+                if (!box.Contains(point)) return AnnotationHandle.None;
+                PointF previous = PointF.Empty;
+                for (int i = 0; i < shape.StrokePoints.Count; i++)
+                {
+                    var current = AnnotationDisplayGeometry.ImagePointToClientPointF(viewport, sourceSize,
+                        AnnotationGeometry.OffsetPoint(shape.StrokePoints[i], shape.StrokeOffset));
+                    if (i == 0 ? AnnotationGeometry.DistancePointSquared(point, current) <= tolerance * tolerance :
+                        AnnotationGeometry.DistanceToSegmentSquared(point, previous, current) <= tolerance * tolerance)
+                        return AnnotationHandle.Move;
+                    previous = current;
+                }
+                return AnnotationHandle.None;
             }
 
-            private static AnnotationHandle HitTestRectangle(Rectangle rect, Point imagePoint, int handleRadius)
+            private static AnnotationHandle HitTestArrow(AnnotationShape shape, Point clientPoint,
+                Rectangle displayRect, Size sourceSize, int handleRadius)
             {
+                var start = AnnotationDisplayGeometry.ImagePointToClientPoint(displayRect, sourceSize, shape.Start);
+                var end = AnnotationDisplayGeometry.ImagePointToClientPoint(displayRect, sourceSize, shape.End);
+                bool nearStart = AnnotationGeometry.GetHandleRect(start, handleRadius).Contains(clientPoint);
+                bool nearEnd = AnnotationGeometry.GetHandleRect(end, handleRadius).Contains(clientPoint);
+                if (nearStart || nearEnd)
+                    return nearStart && (!nearEnd || AnnotationGeometry.DistancePointSquared(clientPoint, start)
+                        <= AnnotationGeometry.DistancePointSquared(clientPoint, end))
+                        ? AnnotationHandle.ArrowStart : AnnotationHandle.ArrowEnd;
+
+                var sourceStroke = Math.Max(2f, shape.StrokeWidth);
+                var sx = displayRect.Width / (double)Math.Max(1, sourceSize.Width);
+                var sy = displayRect.Height / (double)Math.Max(1, sourceSize.Height);
+                var dx = (double)shape.End.X - shape.Start.X;
+                var dy = (double)shape.End.Y - shape.Start.Y;
+                var sourceLength = Math.Sqrt(dx * dx + dy * dy);
+                var clientLength = Math.Sqrt(dx * dx * sx * sx + dy * dy * sy * sy);
+                // Perpendicular stroke width under a non-uniform viewport
+                // transform. Thick visible strokes remain clickable.
+                var perpendicularScale = clientLength > 0
+                    ? sx * sy * sourceLength / clientLength : Math.Max(sx, sy);
+                var tolerance = Math.Max(handleRadius, sourceStroke * perpendicularScale / 2d + handleRadius * 0.3d);
+                if (AnnotationGeometry.DistanceToSegmentSquared(clientPoint, start, end) <= tolerance * tolerance)
+                    return AnnotationHandle.Move;
+
+                // Include the rendered tapered polygon or the head(s) of a
+                // regular capped arrow, not just its center line.
+                PointF[] polygon;
+                if (shape.ArrowStyle == AnnotationArrowStyle.Tapered || shape.ArrowStyle == AnnotationArrowStyle.Block)
+                {
+                    polygon = AnnotationGeometry.GetFilledArrowPoints(shape, shape.Start, shape.End);
+                    if (ContainsTransformedPolygon(polygon, clientPoint, displayRect, sourceSize, handleRadius))
+                        return AnnotationHandle.Move;
+                }
+                else if (shape.ArrowStyle == AnnotationArrowStyle.Single || shape.ArrowStyle == AnnotationArrowStyle.Double)
+                {
+                    polygon = AnnotationGeometry.GetArrowHeadPoints(shape.Start, shape.End, sourceStroke);
+                    if (ContainsTransformedPolygon(polygon, clientPoint, displayRect, sourceSize, handleRadius))
+                        return AnnotationHandle.Move;
+                    if (shape.ArrowStyle == AnnotationArrowStyle.Double &&
+                        ContainsTransformedPolygon(AnnotationGeometry.GetArrowHeadPoints(shape.End, shape.Start, sourceStroke),
+                            clientPoint, displayRect, sourceSize, handleRadius))
+                        return AnnotationHandle.Move;
+                }
+                return AnnotationHandle.None;
+            }
+
+            private static bool ContainsTransformedPolygon(PointF[] polygon, Point point, Rectangle displayRect,
+                Size sourceSize, int radius)
+            {
+                if (polygon.Length < 3) return false;
+                for (int i = 0; i < polygon.Length; i++)
+                    polygon[i] = AnnotationDisplayGeometry.ImagePointToClientPointF(displayRect, sourceSize, polygon[i]);
+                return AnnotationGeometry.IsPointInOrNearPolygon(point, polygon, radius * 0.35d);
+            }
+
+            private static AnnotationHandle HitTestRectangle(Rectangle rect, Point clientPoint, int handleRadius)
+            {
+                // At small zoom several hit areas may overlap. Choose the
+                // nearest visible anchor rather than whichever was enumerated first.
+                var nearest = AnnotationHandle.None;
+                double bestDistance = double.MaxValue;
                 foreach (var pair in GetRectangleHandleRects(rect, handleRadius))
                 {
-                    if (pair.Value.Contains(imagePoint)) return pair.Key;
+                    if (!pair.Value.Contains(clientPoint)) continue;
+                    var center = AnnotationGeometry.GetRectangleCenter(pair.Value);
+                    var distance = AnnotationGeometry.DistancePointSquared(clientPoint, center);
+                    if (distance >= bestDistance) continue;
+                    bestDistance = distance;
+                    nearest = pair.Key;
                 }
-
-                return rect.Contains(imagePoint) ? AnnotationHandle.Move : AnnotationHandle.None;
+                if (nearest != AnnotationHandle.None) return nearest;
+                return rect.Contains(clientPoint) ? AnnotationHandle.Move : AnnotationHandle.None;
             }
         }
 
@@ -146,7 +274,7 @@ namespace Kiritori
                     return AnnotationInteraction.MoveArrow;
                 }
 
-                return handle == AnnotationHandle.Move ? AnnotationInteraction.MoveRectangle : AnnotationInteraction.ResizeRectangle;
+                return IsStrokeKind(kind) || handle == AnnotationHandle.Move ? AnnotationInteraction.MoveRectangle : AnnotationInteraction.ResizeRectangle;
             }
 
             public static Cursor ResolveCursor(bool annotationMode, AnnotationTool tool, AnnotationHandle handle)
@@ -305,6 +433,90 @@ namespace Kiritori
             public static Point GetRectangleCenter(Rectangle rect)
             {
                 return new Point(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2);
+            }
+
+            public static double DistancePointSquared(PointF a, PointF b)
+            {
+                double dx = (double)a.X - b.X, dy = (double)a.Y - b.Y;
+                return dx * dx + dy * dy;
+            }
+
+            public static double DistanceToSegmentSquared(PointF point, PointF start, PointF end)
+            {
+                double dx = (double)end.X - start.X, dy = (double)end.Y - start.Y;
+                double lengthSquared = dx * dx + dy * dy;
+                if (lengthSquared <= 0d) return DistancePointSquared(point, start);
+                double t = ((point.X - start.X) * dx + (point.Y - start.Y) * dy) / lengthSquared;
+                t = Math.Max(0d, Math.Min(1d, t));
+                double px = point.X - (start.X + t * dx), py = point.Y - (start.Y + t * dy);
+                return px * px + py * py;
+            }
+
+            public static bool IsPointInOrNearPolygon(PointF point, PointF[] polygon, double margin)
+            {
+                bool inside = false;
+                for (int i = 0, j = polygon.Length - 1; i < polygon.Length; j = i++)
+                {
+                    var a = polygon[j]; var b = polygon[i];
+                    if (DistanceToSegmentSquared(point, a, b) <= margin * margin) return true;
+                    if ((a.Y > point.Y) != (b.Y > point.Y) &&
+                        point.X < (b.X - a.X) * (point.Y - a.Y) / (b.Y - a.Y) + a.X)
+                        inside = !inside;
+                }
+                return inside;
+            }
+
+            // These source-space points are also used by the actual tapered
+            // renderer; hit geometry stays synchronized with the export.
+            public static PointF[] GetFilledArrowPoints(AnnotationShape shape, Point start, Point end)
+                => shape.ArrowStyle == AnnotationArrowStyle.Block ? GetBlockArrowPoints(shape, start, end) : GetTaperedArrowPoints(shape, start, end);
+
+            private static PointF[] GetBlockArrowPoints(AnnotationShape shape, Point start, Point end)
+            {
+                double dx = (double)end.X - start.X, dy = (double)end.Y - start.Y;
+                double length = Math.Sqrt(dx * dx + dy * dy);
+                if (length < 1d) return Array.Empty<PointF>();
+                double ux = dx / length, uy = dy / length, nx = -uy, ny = ux;
+                PointF P(double along, double side) => new PointF(
+                    (float)(start.X + ux * along + nx * side), (float)(start.Y + uy * along + ny * side));
+                double headLength = Math.Min(length * 0.36d, Math.Min(length * 0.28d, shape.StrokeWidth * 12d));
+                double headStart = length - headLength;
+                double headHalfWidth = Math.Min(shape.StrokeWidth * 3.5d, headLength * 0.65d);
+                double bodyHalfWidth = Math.Min(shape.StrokeWidth * 1.45d, headHalfWidth * 0.48d);
+                return new[] { P(0, -bodyHalfWidth), P(headStart, -bodyHalfWidth), P(headStart, -headHalfWidth),
+                    P(length, 0), P(headStart, headHalfWidth), P(headStart, bodyHalfWidth), P(0, bodyHalfWidth) };
+            }
+
+            public static PointF[] GetTaperedArrowPoints(AnnotationShape shape, Point start, Point end)
+            {
+                double dx = (double)end.X - start.X, dy = (double)end.Y - start.Y;
+                double length = Math.Sqrt(dx * dx + dy * dy);
+                if (length < 1d) return Array.Empty<PointF>();
+                double ux = dx / length, uy = dy / length, nx = -uy, ny = ux;
+                PointF P(double along, double side) => new PointF(
+                    (float)(start.X + ux * along + nx * side), (float)(start.Y + uy * along + ny * side));
+                double headLength = Math.Min(Math.Max(length * 0.22d, shape.StrokeWidth * 9.0d), length * 0.36d);
+                double headStart = length - headLength;
+                double bodyHalfWidthFront = Math.Min(Math.Max(length * 0.026d, shape.StrokeWidth * 2.2d), headLength * 0.22d);
+                double notchDepth = Math.Min(Math.Max(length * 0.028d, shape.StrokeWidth * 1.8d), headLength * 0.16d);
+                double barbOuter = Math.Min(Math.Max(length * 0.095d, shape.StrokeWidth * 5.0d), headLength * 0.42d);
+                double barbAlong = headStart - notchDepth;
+                return new[] { P(0, 0), P(headStart, -bodyHalfWidthFront), P(barbAlong, -barbOuter),
+                    P(length, 0), P(barbAlong, barbOuter), P(headStart, bodyHalfWidthFront) };
+            }
+
+            public static PointF[] GetArrowHeadPoints(Point start, Point tip, float stroke)
+            {
+                double dx = (double)tip.X - start.X, dy = (double)tip.Y - start.Y;
+                double length = Math.Sqrt(dx * dx + dy * dy);
+                if (length < 1d) return Array.Empty<PointF>();
+                double ux = dx / length, uy = dy / length;
+                // Matches AdjustableArrowCap(4, 6, true) in source pen units.
+                double depth = 6d * stroke, halfWidth = 2d * stroke;
+                double x = tip.X - ux * depth, y = tip.Y - uy * depth;
+                return new[] { new PointF(tip.X, tip.Y),
+                    new PointF((float)(x - uy * halfWidth), (float)(y + ux * halfWidth)),
+                    new PointF((float)(x + uy * halfWidth), (float)(y - ux * halfWidth)) };
             }
 
             public static int DistanceSquared(Point a, Point b)

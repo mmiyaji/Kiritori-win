@@ -1,4 +1,5 @@
 ﻿using System;
+using Kiritori.Helpers;
 using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
@@ -20,7 +21,7 @@ namespace Kiritori.Views.Capture
             ("3) 1024×768 (4:3)",   1024, 768),
             ("4) 1280×720 (HD)",    1280, 720),
             ("5) 1920×1080 (FHD)",  1920,1080),
-            ("カスタム",               0,    0), // カスタムサイズ
+            ("Custom",               0,    0), // カスタムサイズ
         };
 
         public int OutW => (int)_numW.Value;
@@ -30,8 +31,8 @@ namespace Kiritori.Views.Capture
 
         public FixedSizePresetDialog()
         {
-            Text = "Fixed-size Capture";
-            Font = new Font("Segoe UI", 9f, GraphicsUnit.Point);
+            Text = SR.T("Capture.FixedSize.Title", "Fixed-size Capture");
+            UiFont.Bind(this, 9f);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false;
             ShowInTaskbar = false;
@@ -39,9 +40,10 @@ namespace Kiritori.Views.Capture
             StartPosition = FormStartPosition.CenterScreen; // 画面中央
             ClientSize = new Size(360, 170);
 
-            var lblPreset = new Label { Left = 12, Top = 14, Width = 60, Text = "プリセット" };
+            var lblPreset = new Label { Left = 12, Top = 14, Width = 60, Text = SR.T("Capture.FixedSize.Preset", "Preset") };
             _cmbPreset = new ComboBox { Left = 80, Top = 10, Width = 260, DropDownStyle = ComboBoxStyle.DropDownList };
-            foreach (var p in _presets) _cmbPreset.Items.Add(p.Label);
+            for (int i = 0; i < _presets.Length; i++)
+                _cmbPreset.Items.Add(i == _presets.Length - 1 ? SR.T("Capture.FixedSize.Custom", "Custom") : _presets[i].Label);
             _cmbPreset.SelectedIndexChanged += (s, e) => {
                 int i = _cmbPreset.SelectedIndex;
                 if (i >= 0 && i < _presets.Length - 1)
@@ -51,15 +53,15 @@ namespace Kiritori.Views.Capture
                 }
             };
 
-            var lblW = new Label { Left = 12, Top = 56, Width = 20, Text = "W" };
+            var lblW = new Label { Left = 12, Top = 56, Width = 20, Text = SR.T("Capture.FixedSize.Width", "W") };
             _numW = new NumericUpDown { Left = 40, Top = 52, Width = 90, Minimum = 10, Maximum = 10000, Increment = 10, Value = 640 };
-            var lblH = new Label { Left = 150, Top = 56, Width = 20, Text = "H" };
+            var lblH = new Label { Left = 150, Top = 56, Width = 28, Text = SR.T("Capture.FixedSize.Height", "H") };
             _numH = new NumericUpDown { Left = 178, Top = 52, Width = 90, Minimum = 10, Maximum = 10000, Increment = 10, Value = 360 };
 
-            _chkRemember = new CheckBox { Left = 12, Top = 88, Width = 200, Text = "このサイズを記憶する" };
+            _chkRemember = new CheckBox { Left = 12, Top = 88, Width = 200, Text = SR.T("Capture.FixedSize.Remember", "Remember this size") };
 
             _ok = new Button { Left = 186, Top = 120, Width = 75, Text = "OK" };
-            _cancel = new Button { Left = 267, Top = 120, Width = 75, Text = "Cancel" };
+            _cancel = new Button { Left = 267, Top = 120, Width = 75, Text = SR.T("Text.BtnCancel", "Cancel") };
             _ok.Click += (s, e) => { SafeHide(); DialogResult = DialogResult.OK; };
             _cancel.Click += (s, e) => { SafeHide(); DialogResult = DialogResult.Cancel; };
 

@@ -412,7 +412,7 @@
     <value>On app launch</value>
   </data>
   <data name="Text.OpenMenuOnAppStart.Desc" xml:space="preserve">
-    <value>Automatically shows this settings window when the app starts. Windows startup (launch at sign-in) is configured in the General tab.</value>
+    <value>Shows this settings window when Kiritori starts.</value>
   </data>
   <data name="Text.Shortcuts" xml:space="preserve">
     <value>Shortcuts</value>
@@ -613,7 +613,7 @@
     <value>Hide from screen capture (Recommended)</value>
   </data>
   <data name="Desc.HideFromCapture" xml:space="preserve">
-    <value>When ON (recommended), this window will not appear in screen sharing/recording apps (Zoom/OBS/etc.).</value>
+    <value>Requests Windows screen-capture exclusion. Not guaranteed for every capture method.</value>
   </data>
   <data name="Tab.Logs" xml:space="preserve">
     <value>Logs</value>
@@ -889,7 +889,7 @@
     <value>Ascending</value>
   </data>
   <data name="History.Toolbar.Clear" xml:space="preserve">
-    <value>Clear</value>
+    <value>Clear search</value>
   </data>
   <data name="History.Toolbar.DeleteSelected" xml:space="preserve">
     <value>Delete Selected</value>
@@ -904,7 +904,7 @@
     <value>Delete the selected {0} item(s)?</value>
   </data>
   <data name="History.Dialog.DeleteFilesWarning" xml:space="preserve">
-    <value>{0} captured file(s) will be moved to the Recycle Bin.</value>
+    <value>{0} stored history image(s) will be moved to the Recycle Bin.</value>
   </data>
   <data name="History.Dialog.DeleteHistoryOnlyNotice" xml:space="preserve">
     <value>{0} item(s) will only be removed from history.</value>
@@ -965,11 +965,11 @@
     <comment>@MutedRule(WhiteSpaceTail)@MutedRule(StringFormat)@MutedRule(PunctuationTail)@MutedRule(PunctuationLead)</comment>
   </data>
   <data name="GifNotice.Line.SizeGeneric" xml:space="preserve">
-    <value>• Size optimization: downscale / palette reduction to keep file size small</value>
+    <value>• Size optimization: limits the longer side</value>
     <comment>@MutedRule(PunctuationLead)</comment>
   </data>
   <data name="GifNotice.Line.SizeWithWidth" xml:space="preserve">
-    <value>• Size optimization: max width {0}px (downscale / palette reduction)</value>
+    <value>• Size optimization: longer side limited to {0}px</value>
     <comment>@MutedRule(PunctuationLead)</comment>
   </data>
   <data name="GifNotice.Line.LimitOn" xml:space="preserve">
@@ -977,11 +977,11 @@
     <comment>@MutedRule(PunctuationLead)</comment>
   </data>
   <data name="GifNotice.Line.LimitOff" xml:space="preserve">
-    <value>• Time limit: none (auto-stop disabled)</value>
+    <value>• Time limit: none (safety limits still apply)</value>
     <comment>@MutedRule(PunctuationLead)</comment>
   </data>
   <data name="GifNotice.Footer" xml:space="preserve">
-    <value>You can adjust these in Appearance &gt; Live Preview.</value>
+    <value>Adjust these under Recording &amp; GIF &gt; GIF creation.</value>
     <comment>@MutedRule(PunctuationTail)@MutedRule(PunctuationLead)</comment>
   </data>
   <data name="Setting.Display.GifOptimize" xml:space="preserve">
@@ -1138,9 +1138,9 @@
   <data name="Menu.LiveEffect.MosaicStrength.Medium" xml:space="preserve"><value>Medium</value></data>
   <data name="Menu.LiveEffect.MosaicStrength.Strong" xml:space="preserve"><value>Strong</value></data>
   <data name="Annotation.Title" xml:space="preserve"><value>Annotations</value></data>
-  <data name="Annotation.Move" xml:space="preserve"><value>Move (M)</value></data>
-  <data name="Annotation.Rectangle" xml:space="preserve"><value>Rectangle (R)</value></data>
-  <data name="Annotation.Arrow" xml:space="preserve"><value>Arrow (A)</value></data>
+  <data name="Annotation.Move" xml:space="preserve"><value>Select / Move</value></data>
+  <data name="Annotation.Rectangle" xml:space="preserve"><value>Rectangle</value></data>
+  <data name="Annotation.Arrow" xml:space="preserve"><value>Arrow</value></data>
   <data name="Annotation.Style" xml:space="preserve"><value>Style</value></data>
   <data name="Annotation.Color" xml:space="preserve"><value>Color</value></data>
   <data name="Annotation.Width" xml:space="preserve"><value>Width</value></data>
@@ -1151,11 +1151,11 @@
   <data name="Annotation.UndoHint" xml:space="preserve"><value>Undo the last edit (Ctrl+Z).</value></data>
   <data name="Annotation.ClearHint" xml:space="preserve"><value>Remove all annotations from this capture.</value></data>
   <data name="Annotation.DoneHint" xml:space="preserve"><value>Keep the annotations and finish editing. F6 switches between the image and this palette.</value></data>
-  <data name="Annotation.MoveHint" xml:space="preserve"><value>Drag the image background to move the capture.</value></data>
+  <data name="Annotation.MoveHint" xml:space="preserve"><value>Click an annotation to select or drag it to move. Drag the image background to move the capture.</value></data>
   <data name="Annotation.RectangleHint" xml:space="preserve"><value>Draw a rectangle. Drag an existing annotation to move or resize it.</value></data>
   <data name="Annotation.ArrowHint" xml:space="preserve"><value>Draw an arrow. Drag either endpoint to adjust its direction and length.</value></data>
   <data name="Annotation.SelectedHint" xml:space="preserve"><value>Selected annotation · edit color, style or width</value></data>
-  <data name="Annotation.DrawHint" xml:space="preserve"><value>Drag to draw · click an annotation to edit it</value></data>
+  <data name="Annotation.DrawHint" xml:space="preserve"><value>Draw over the image, even over existing annotations. Use Select to edit an annotation.</value></data>
   <data name="Annotation.Status" xml:space="preserve"><value>{0} annotations  ·  {1}</value></data>
   <data name="Annotation.Color.Orange" xml:space="preserve"><value>Orange</value></data>
   <data name="Annotation.Color.Blue" xml:space="preserve"><value>Blue</value></data>
@@ -1181,10 +1181,13 @@
   <data name="Annotation.Style.Double" xml:space="preserve"><value>Double arrow</value></data>
   <data name="Annotation.Style.Line" xml:space="preserve"><value>Line</value></data>
   <data name="Annotation.Style.Tapered" xml:space="preserve"><value>Tapered arrow</value></data>
+  <data name="Annotation.Style.Block" xml:space="preserve"><value>Block arrow</value></data>
+  <data name="Annotation.ArrowStyles" xml:space="preserve"><value>Arrow styles</value></data>
+  <data name="Annotation.ArrowStylesHint" xml:space="preserve"><value>Choose an arrow shape. The last drawing style is remembered.</value></data>
   <data name="Annotation.Redo" xml:space="preserve"><value>Redo</value></data>
   <data name="Annotation.RedoHint" xml:space="preserve"><value>Restore the last undone edit (Ctrl+Y).</value></data>
   <data name="Annotation.Text" xml:space="preserve"><value>Text</value></data>
-  <data name="Annotation.TextHint" xml:space="preserve"><value>Click to add text. Double-click text to edit it.</value></data>
+  <data name="Annotation.TextHint" xml:space="preserve"><value>Click and type directly. Enter: new line; Ctrl+Enter or click the image: apply; Esc: cancel. Use Select to edit existing text.</value></data>
   <data name="Annotation.Step" xml:space="preserve"><value>Numbered marker</value></data>
   <data name="Annotation.StepHint" xml:space="preserve"><value>Click to place the next numbered marker.</value></data>
   <data name="Annotation.Mosaic" xml:space="preserve"><value>Pixelate area</value></data>
@@ -1214,4 +1217,501 @@
   <data name="ImageEffect.MosaicStrong" xml:space="preserve"><value>Strong</value></data>
   <data name="ImageEffect.Sepia" xml:space="preserve"><value>Sepia</value></data>
   <data name="ImageEffect.Grayscale" xml:space="preserve"><value>Grayscale</value></data>
+  <data name="Update.Check" xml:space="preserve"><value>Check for updates</value></data>
+  <data name="Update.Checking" xml:space="preserve"><value>Checking for updates…</value></data>
+  <data name="Update.Current" xml:space="preserve"><value>You have the latest available version.</value></data>
+  <data name="Update.StoreAvailable" xml:space="preserve"><value>An update is available from Microsoft Store.</value></data>
+  <data name="Update.VersionAvailable" xml:space="preserve"><value>Kiritori {0} is available.</value></data>
+  <data name="Update.ConfirmRestart" xml:space="preserve"><value>Installing the update closes Kiritori. Save any captures, edits, and recordings you want to keep. Install now?</value></data>
+  <data name="Update.FinishWorkFirst" xml:space="preserve"><value>Finish and save active captures, settings, recordings and other operations, then try the update again. Close any capture windows first.</value></data>
+  <data name="Update.WorkBlocked" xml:space="preserve"><value>An application update is in progress. Try again afterwards.</value></data>
+  <data name="Update.Downloading" xml:space="preserve"><value>Downloading and verifying the update…</value></data>
+  <data name="Update.Installing" xml:space="preserve"><value>Installing the update…</value></data>
+  <data name="Update.Completed" xml:space="preserve"><value>The update was installed.</value></data>
+  <data name="Update.Canceled" xml:space="preserve"><value>Update canceled.</value></data>
+  <data name="Update.LowBattery" xml:space="preserve"><value>Connect to power and try the update again.</value></data>
+  <data name="Update.Wifi" xml:space="preserve"><value>Connect to Wi-Fi and try the update again.</value></data>
+  <data name="Update.StoreFailed" xml:space="preserve"><value>Windows could not complete the Store update check or installation. Check your connection and whether your organization allows Store update services.</value></data>
+  <data name="Update.Failed" xml:space="preserve"><value>Kiritori could not complete the update.</value></data>
+  <data name="Update.IncludePrereleases" xml:space="preserve"><value>Include Beta releases</value></data>
+  <data name="Update.BetaVersionAvailable" xml:space="preserve"><value>Kiritori {0} (Beta) is available.</value></data>
+  <data name="Update.BetaWarning" xml:space="preserve"><value>Beta releases may be unstable. Only continue if you want to try unfinished features.</value></data>
+  <data name="Update.NoNewerStable" xml:space="preserve"><value>No newer stable release is available.</value></data>
+  <data name="Update.ChannelFailed" xml:space="preserve"><value>The update channel preference could not be read or saved. Beta is off for this session; check the setting after restarting.</value></data>
+  <data name="Update.UnsupportedEnvironment" xml:space="preserve"><value>This installation cannot be updated as a standalone GitHub release.</value></data>
+  <data name="Update.ChannelTip" xml:space="preserve"><value>Changes apply immediately, independently of Save or Cancel. Turning Beta off never downgrades your installation.</value></data>
+  <data name="Language.SaveFailed" xml:space="preserve"><value>The display language could not be saved. Please try again.</value></data>
+  <data name="Extensions.Status.RepairRequired" xml:space="preserve">
+    <value>Repair required</value>
+  </data>
+  <data name="Extensions.Status.ExternalConfigured" xml:space="preserve">
+    <value>Explicit external FFmpeg path is checked separately when recording.</value>
+  </data>
+  <data name="Extensions.InstallDialog.Activating" xml:space="preserve">
+    <value>Activating...</value>
+  </data>
+  <data name="Extensions.InstallDialog.ConfirmDetails" xml:space="preserve">
+    <value>Install "{0}" ({1})?&#13;&#10;Download size: {2}&#13;&#10;Source: {3}&#13;&#10;SHA-256: {4}</value>
+  </data>
+  <data name="Extensions.InstallDialog.Cancelling" xml:space="preserve">
+    <value>Cancelling...</value>
+  </data>
+  <data name="Extensions.Status.Working" xml:space="preserve">
+    <value>Working...</value>
+  </data>
+  <data name="Extensions.Errors.LoadFailed" xml:space="preserve">
+    <value>Failed to load extension repository.</value>
+  </data>
+  <data name="Extensions.Errors.OperationFailed" xml:space="preserve">
+    <value>Operation failed:</value>
+  </data>
+  <data name="Extensions.Errors.UninstallFailed" xml:space="preserve">
+    <value>Uninstall failed:</value>
+  </data>
+  <data name="Extensions.Errors.FolderNotFound" xml:space="preserve">
+    <value>Install folder not found.</value>
+  </data>
+  <data name="Extensions.ConfirmUninstall" xml:space="preserve">
+    <value>Uninstall "{0}"?</value>
+  </data>
+  <data name="Extensions.Status.SecurityUpgrade" xml:space="preserve">
+    <value>Security update required</value>
+  </data>
+  <data name="Capture.DisplayChanged" xml:space="preserve">
+    <value>The display image could not be captured correctly. Please try again.</value>
+  </data>
+  <data name="Settings.Loading" xml:space="preserve">
+    <value>Loading...</value>
+  </data>
+  <data name="Tab.Updates" xml:space="preserve"><value>Updates</value></data>
+  <data name="Update.Installed" xml:space="preserve"><value>Installed version</value></data>
+  <data name="Update.Application" xml:space="preserve"><value>Application updates</value></data>
+  <data name="Update.VersionFormat" xml:space="preserve"><value>Version {0}</value></data>
+  <data name="Update.BuildDateFormat" xml:space="preserve"><value>Build date: {0:d}</value></data>
+  <data name="Nav.Capture" xml:space="preserve"><value>Capture</value></data>
+  <data name="Nav.Window" xml:space="preserve"><value>Window &amp; display</value></data>
+  <data name="Nav.Recording" xml:space="preserve"><value>Recording &amp; GIF</value></data>
+  <data name="Nav.Modules" xml:space="preserve"><value>Additional modules</value></data>
+  <data name="Nav.Advanced" xml:space="preserve"><value>Advanced settings</value></data>
+  <data name="Nav.Language" xml:space="preserve"><value>Language</value></data>
+  <data name="Nav.Startup" xml:space="preserve"><value>Startup</value></data>
+  <data name="Nav.HistoryOptions" xml:space="preserve"><value>History settings</value></data>
+  <data name="Nav.ExitApp" xml:space="preserve"><value>Exit app</value></data>
+  <data name="Nav.Website" xml:space="preserve"><value>Official website</value></data>
+  <data name="Nav.OcrAuto" xml:space="preserve"><value>Auto (Windows preferred language)</value></data>
+  <data name="Nav.UpdateCheckDescription" xml:space="preserve"><value>Check for the latest version.</value></data>
+  <data name="Hotkey.Capture.Cancel" xml:space="preserve"><value>Cancel</value></data>
+  <data name="Hotkey.Capture.Confirm" xml:space="preserve"><value>Confirm</value></data>
+  <data name="Hotkey.Capture.Duplicate" xml:space="preserve"><value>This shortcut is already assigned.</value></data>
+  <data name="Hotkey.Capture.Field" xml:space="preserve"><value>Shortcut input</value></data>
+  <data name="Hotkey.Capture.Hint" xml:space="preserve"><value>Tab: move focus   Esc: cancel</value></data>
+  <data name="Hotkey.Capture.Prompt" xml:space="preserve"><value>Press the key combination you want to use.</value></data>
+  <data name="Hotkey.Capture.Title" xml:space="preserve"><value>Set shortcut</value></data>
+<data name="Shortcut.LoadCurrent" xml:space="preserve"><value>Load image in current window</value></data>
+
+  <data name="Shortcut.OpenNew" xml:space="preserve"><value>Open image in new window</value></data>
+
+  <data name="Shortcut.MoveLeft" xml:space="preserve"><value>Move left</value></data>
+
+  <data name="Shortcut.MoveRight" xml:space="preserve"><value>Move right</value></data>
+
+  <data name="Shortcut.MoveUp" xml:space="preserve"><value>Move up</value></data>
+
+  <data name="Shortcut.MoveDown" xml:space="preserve"><value>Move down</value></data>
+
+  <data name="Shortcut.FastMoveLeft" xml:space="preserve"><value>Move left (large step)</value></data>
+
+  <data name="Shortcut.FastMoveRight" xml:space="preserve"><value>Move right (large step)</value></data>
+
+  <data name="Shortcut.FastMoveUp" xml:space="preserve"><value>Move up (large step)</value></data>
+
+  <data name="Shortcut.FastMoveDown" xml:space="preserve"><value>Move down (large step)</value></data>
+
+  <data name="Shortcut.WindowMovement" xml:space="preserve"><value>Window movement</value></data>
+
+  <data name="Shortcut.WindowReserved" xml:space="preserve"><value>This key is reserved for Windows, keyboard navigation, annotation editing, or text selection.</value></data>
+
+  <data name="Shortcut.WindowGlobalConflict" xml:space="preserve"><value>This key is already used or reserved by a global capture shortcut.</value></data>
+
+  <data name="Shortcut.WindowConflictGlobal" xml:space="preserve"><value>This shortcut is used by a capture window operation.</value></data>
+
+  <data name="Shortcut.WindowDuplicate" xml:space="preserve"><value>This key is already assigned to {0}.</value></data>
+
+  <data name="Shortcut.ResetAction" xml:space="preserve"><value>Reset {0}</value></data>
+
+  <data name="Shortcut.WindowReservedNote" xml:space="preserve"><value>Esc closes a capture window, or exits annotation or text selection mode. The default Ctrl+0 and Ctrl+9 also work on the numeric keypad. Changes apply when you save settings.</value></data>
+
+  <data name="Shortcut.ResetWindowAll" xml:space="preserve"><value>Reset all window shortcuts</value></data>
+
+  <data name="Setting.Display.WindowOperationShortcuts" xml:space="preserve"><value>Window operation shortcuts</value></data>
+  <data name="Setting.Display.AnnotationArrowStyle" xml:space="preserve"><value>Last annotation arrow style</value></data>
+  <data name="Hotkey.Capture.RegisterFailed" xml:space="preserve"><value>The global shortcut could not be registered. Your previous shortcuts are unchanged.</value></data>
+  <data name="Hotkey.Capture.Reserved" xml:space="preserve"><value>Use Ctrl or Alt with a key, or a supported function key. This key is reserved or unsupported.</value></data>
+  <data name="Hotkey.Capture.RollbackFailed" xml:space="preserve"><value>A previous shortcut could not be restored; restart Kiritori to retry.</value></data>
+  <data name="Hotkey.Capture.Unavailable" xml:space="preserve"><value>The shortcut {0} could not be registered. It may be used by another app.</value></data>
+  <data name="Settings.LoadFailed" xml:space="preserve"><value>Could not load settings. Close and reopen this window to retry.</value></data>
+  <data name="History.Detail.Preview" xml:space="preserve"><value>Image preview</value></data>
+  <data name="History.Detail.Select" xml:space="preserve"><value>Select a capture to preview it.</value></data>
+  <data name="History.Detail.CopyImage" xml:space="preserve"><value>Copy image</value></data>
+  <data name="History.Detail.Folder" xml:space="preserve"><value>Open folder</value></data>
+  <data name="History.Detail.Ocr" xml:space="preserve"><value>OCR (extracted text)</value></data>
+  <data name="History.Detail.CopySelection" xml:space="preserve"><value>Copy</value></data>
+  <data name="History.Detail.SelectAll" xml:space="preserve"><value>Select all</value></data>
+  <data name="History.Detail.CopyText" xml:space="preserve"><value>Copy text</value></data>
+  <data name="History.Detail.NoOcr" xml:space="preserve"><value>No extracted text.</value></data>
+  <data name="History.Detail.ActiveView" xml:space="preserve"><value>Current view</value></data>
+  <data name="History.Detail.Count" xml:space="preserve"><value>{0} items</value></data>
+  <data name="History.Detail.FilteredCount" xml:space="preserve"><value>{0} / {1} items</value></data>
+  <data name="History.Detail.SelectedCount" xml:space="preserve"><value>{0} selected</value></data>
+  <data name="History.Detail.Multiple" xml:space="preserve"><value>Select one capture to preview it.</value></data>
+  <data name="History.Detail.OcrTruncated" xml:space="preserve"><value>(Preview shortened; Copy text copies the full result.)</value></data>
+  <data name="History.Detail.Large" xml:space="preserve"><value>This image is too large for a preview. Use Open to view the original.</value></data>
+  <data name="History.Detail.Missing" xml:space="preserve"><value>The original image is no longer available.</value></data>
+  <data name="History.Detail.Unreadable" xml:space="preserve"><value>The image could not be previewed.</value></data>
+  <data name="History.Detail.List" xml:space="preserve"><value>List</value></data>
+  <data name="History.Detail.Grid" xml:space="preserve"><value>Grid</value></data>
+  <data name="History.Detail.NoMatches" xml:space="preserve"><value>No matching captures</value></data>
+  <data name="History.Detail.NoMatchesBody" xml:space="preserve"><value>Try another search or clear the filter.</value></data>
+  <data name="History.Detail.Search" xml:space="preserve"><value>Search files or OCR</value></data>
+  <data name="History.Detail.Today" xml:space="preserve"><value>Today</value></data>
+  <data name="History.Detail.Yesterday" xml:space="preserve"><value>Yesterday</value></data>
+  <data name="History.Detail.GroupCount" xml:space="preserve"><value>{0} ({1})</value></data>
+  <data name="Advanced.Bulk" xml:space="preserve"><value>Bulk actions…</value></data>
+  <data name="Advanced.ConfirmImport" xml:space="preserve"><value>Replace matching Advanced draft values, including hidden rows, from the selected file? Changes are saved only when you save settings.</value></data>
+  <data name="Advanced.ConfirmReload" xml:space="preserve"><value>Discard all unsaved Advanced edits, including hidden rows? Other settings are unchanged.</value></data>
+  <data name="Advanced.ConfirmReset" xml:space="preserve"><value>Reset all editable Advanced settings, including hidden rows, to their defaults? Changes are saved only when you save settings.</value></data>
+  <data name="Advanced.Count" xml:space="preserve"><value>{0} of {1}</value></data>
+  <data name="Advanced.Detail" xml:space="preserve"><value>Type: {0}   |   Default: {1}</value></data>
+  <data name="Advanced.Empty" xml:space="preserve"><value>(empty)</value></data>
+  <data name="Advanced.FileError" xml:space="preserve"><value>The settings file could not be read or written. Check that it is valid and try again.</value></data>
+  <data name="Advanced.Filter.All" xml:space="preserve"><value>All</value></data>
+  <data name="Advanced.Filter.NonDefault" xml:space="preserve"><value>Non-default</value></data>
+  <data name="Advanced.Filter.Unsaved" xml:space="preserve"><value>Unsaved changes</value></data>
+  <data name="Advanced.InvalidValue" xml:space="preserve"><value>Check the value for {0}.</value></data>
+  <data name="Advanced.NoDescription" xml:space="preserve"><value>No description available.</value></data>
+  <data name="Advanced.NonDefault" xml:space="preserve"><value>Custom</value></data>
+  <data name="Advanced.NoSelection" xml:space="preserve"><value>Select a setting to see its description and default value.</value></data>
+  <data name="Advanced.ReadOnly" xml:space="preserve"><value>Read-only</value></data>
+  <data name="Advanced.ReloadDraft" xml:space="preserve"><value>Discard Advanced changes</value></data>
+  <data name="Advanced.Search" xml:space="preserve"><value>Search</value></data>
+  <data name="Advanced.Selection" xml:space="preserve"><value>Selected setting</value></data>
+  <data name="Advanced.Status" xml:space="preserve"><value>Status</value></data>
+  <data name="Advanced.Unsaved" xml:space="preserve"><value>Unsaved</value></data>
+  <data name="Modules.Intro" xml:space="preserve"><value>Add optional capabilities to Kiritori.</value></data>
+  <data name="Modules.Status.Enabled" xml:space="preserve"><value>Installed · Enabled</value></data>
+  <data name="Modules.Status.Disabled" xml:space="preserve"><value>Installed · Disabled</value></data>
+  <data name="Modules.Status.NotInstalled" xml:space="preserve"><value>Not installed</value></data>
+  <data name="Modules.Status.UpdateAvailable" xml:space="preserve"><value>Update available</value></data>
+  <data name="Modules.Ffmpeg.Purpose" xml:space="preserve"><value>Enables MP4 and GIF recording in Live Preview.</value></data>
+  <data name="Modules.Versions" xml:space="preserve"><value>Installed: {0}    |    Available: {1}</value></data>
+  <data name="Modules.InstallUnavailable" xml:space="preserve"><value>Installation is currently unavailable. Refresh to check again.</value></data>
+  <data name="Modules.Action.Update" xml:space="preserve"><value>Update</value></data>
+  <data name="Modules.Action.Repair" xml:space="preserve"><value>Repair</value></data>
+  <data name="Modules.Action.Install" xml:space="preserve"><value>Install</value></data>
+  <data name="Modules.Action.More" xml:space="preserve"><value>More options…</value></data>
+  <data name="Modules.Status.Checking" xml:space="preserve"><value>Checking module availability…</value></data>
+  <data name="Modules.Status.CheckFailed" xml:space="preserve"><value>Module status could not be verified. Refresh to try again.</value></data>
+  <data name="Modules.Status.Empty" xml:space="preserve"><value>No additional modules are available.</value></data>
+  <data name="Recording.Card.Live" xml:space="preserve">
+    <value>Recording &amp; Live Preview</value>
+  </data>
+  <data name="Recording.Card.Gif" xml:space="preserve">
+    <value>GIF creation</value>
+  </data>
+  <data name="Recording.Folder.Unset" xml:space="preserve">
+    <value>Not set. Recordings use the default temporary folder.</value>
+  </data>
+  <data name="Recording.Gif.Duration" xml:space="preserve">
+    <value>Time limit (seconds)</value>
+  </data>
+  <data name="Recording.Gif.Fps" xml:space="preserve">
+    <value>Frame rate (FPS)</value>
+  </data>
+  <data name="Recording.Gif.Resize" xml:space="preserve">
+    <value>Limit resolution</value>
+  </data>
+  <data name="Recording.Gif.LongSide" xml:space="preserve">
+    <value>Maximum long side (px)</value>
+  </data>
+  <data name="Recording.Gif.QualityHint" xml:space="preserve">
+    <value>Higher FPS and resolution increase file size. Optimization limits resolution; GIF color reduction remains active.</value>
+  </data>
+  <data name="Recording.Gif.LimitHint" xml:space="preserve">
+    <value>0 seconds = no time limit. Recording still stops at the safety limits (1,800 stored frames or 512 MiB of buffered image data).</value>
+  </data>
+  <data name="GifNotice.Line.OptimizeOn" xml:space="preserve"><value>• Size optimization: enabled (limits the longer side)</value></data>
+  <data name="GifNotice.Line.OptimizeOff" xml:space="preserve"><value>• Size optimization: disabled (GIF color reduction still applies)</value></data>
+  <data name="Log.CaptureLevel" xml:space="preserve"><value>Recording level</value></data>
+  <data name="Log.DisplayLevel" xml:space="preserve"><value>Display filter</value></data>
+  <data name="Log.Search" xml:space="preserve"><value>Search</value></data>
+  <data name="Log.Pause" xml:space="preserve"><value>Pause</value></data>
+  <data name="Log.Resume" xml:space="preserve"><value>Resume</value></data>
+  <data name="Log.Copy" xml:space="preserve"><value>Copy</value></data>
+  <data name="Log.Output" xml:space="preserve"><value>Log messages</value></data>
+  <data name="Log.CaptureTip" xml:space="preserve"><value>Controls which new logs are recorded. OFF stops recording new logs.</value></data>
+  <data name="Log.DisplayTip" xml:space="preserve"><value>Filters messages already recorded. Does not change recording.</value></data>
+  <data name="Log.SearchTip" xml:space="preserve"><value>Find matching text in the displayed log level.</value></data>
+  <data name="Log.PauseTip" xml:space="preserve"><value>Freeze this view while recording continues.</value></data>
+  <data name="Log.CopyTip" xml:space="preserve"><value>Copy the selection, or all visible logs when nothing is selected.</value></data>
+  <data name="Log.ClearTip" xml:space="preserve"><value>Clear this view only. Recorded logs and log files are retained.</value></data>
+  <data name="Log.SaveFailed" xml:space="preserve"><value>The log preference could not be saved. The setting was not changed.</value></data>
+  <data name="Log.CopyFailed" xml:space="preserve"><value>Could not copy the log. Please try again.</value></data>
+  <data name="Advanced.DedicatedLogs" xml:space="preserve"><value>Change this option in the Logs tab.</value></data>
+  <data name="Advanced.DedicatedHistory" xml:space="preserve"><value>Change the history limit using the dedicated history setting.</value></data>
+  <data name="Modules.Version.None" xml:space="preserve"><value>None</value></data>
+<data name="History.Detail.RetryPreview" xml:space="preserve"><value>Retry preview</value></data>
+  <data name="History.Dialog.DeleteFilesFailed" xml:space="preserve"><value>{0} image(s) could not be deleted. They remain in history.</value></data>
+  <data name="Annotation.CopyHint" xml:space="preserve"><value>Copy the image with annotations without ending editing.</value></data>
+  <data name="Annotation.SaveHint" xml:space="preserve"><value>Save the image with annotations without ending editing.</value></data>
+  <data name="Annotation.InlineTextHint" xml:space="preserve"><value>Enter: new line | Ctrl+Enter: apply | Esc: cancel</value></data>
+  <data name="History.Retention.Title" xml:space="preserve"><value>Confirm history cleanup</value></data>
+  <data name="History.Retention.Confirm" xml:space="preserve"><value>With a limit of {1}, {0} older history entries will be removed. App-owned saved images will also be deleted. Continue? Choose No to keep all other edits unsaved.</value></data>
+  <data name="History.Retention.LoadFailed" xml:space="preserve"><value>History could not be checked. Nothing will be deleted; your edits are kept. Please try again.</value></data>
+  <data name="History.Retention.ProtectedCount" xml:space="preserve"><value>{0} protected</value></data>
+  <data name="History.Retention.Hint" xml:space="preserve"><value>Older history is protected because the saved limit does not match. To clean up, edit the history limit in General and confirm when saving.</value></data>
+  <data name="Startup.ConfigRecoveryRestart" xml:space="preserve">
+    <value>The damaged settings file was backed up. Restart Kiritori to load default or available settings. Original settings:</value>
+  </data>
+  <data name="Startup.ConfigRecoveryFailed" xml:space="preserve">
+    <value>Kiritori could not safely load its settings. Startup was stopped without deleting its configuration.</value>
+  </data>
+  <data name="Startup.ConfigRecovered" xml:space="preserve">
+    <value>Kiritori recovered its settings. The original file is kept at:</value>
+  </data>
+  <data name="Annotation.ToolPicker" xml:space="preserve"><value>More drawing tools</value></data>
+  <data name="Annotation.ToolPickerHint" xml:space="preserve"><value>Choose a drawing or annotation tool.</value></data>
+  <data name="Annotation.MoreActions" xml:space="preserve"><value>More actions</value></data>
+  <data name="Annotation.MoreActionsHint" xml:space="preserve"><value>Open additional annotation actions.</value></data>
+  <data name="Annotation.Ellipse" xml:space="preserve"><value>Ellipse</value></data>
+  <data name="Annotation.EllipseHint" xml:space="preserve"><value>Drag to draw an ellipse.</value></data>
+  <data name="Annotation.Pen" xml:space="preserve"><value>Pen</value></data>
+  <data name="Annotation.PenHint" xml:space="preserve"><value>Drag to draw freely.</value></data>
+  <data name="Annotation.Highlighter" xml:space="preserve"><value>Highlighter</value></data>
+  <data name="Annotation.HighlighterHint" xml:space="preserve"><value>Drag to mark an area with translucent color.</value></data>
+  <data name="Annotation.ToolPickerSelected" xml:space="preserve"><value>{0} (selected)</value></data>
+  <data name="Annotation.ToolPickerNotSelected" xml:space="preserve"><value>{0} (not selected)</value></data>
+  <data name="Annotation.FinishGestureFirst" xml:space="preserve"><value>Finish drawing first.</value></data>
+  <data name="Annotation.StrokeLimitReached" xml:space="preserve"><value>Stroke completed. Start another to continue.</value></data>
+  <data name="Annotation.FinishTextFirst" xml:space="preserve"><value>Finish editing the text first.</value></data>
+  <data name="Annotation.InvalidResizeRestored" xml:space="preserve"><value>Resize cancelled: shape is too small.</value></data>
+  <data name="Nav.AppearanceLanguage" xml:space="preserve"><value>Appearance and language</value></data>
+  <data name="Theme.Label" xml:space="preserve"><value>Theme</value></data>
+  <data name="Theme.System" xml:space="preserve"><value>Use system setting</value></data>
+  <data name="Theme.Light" xml:space="preserve"><value>Light</value></data>
+  <data name="Theme.Dark" xml:space="preserve"><value>Dark</value></data>
+  <data name="Theme.SaveFailed" xml:space="preserve"><value>Could not save the theme setting.</value></data>
+  <data name="LicenseDialog.Title" xml:space="preserve"><value>Third-party licenses</value></data>
+  <data name="LicenseDialog.Description" xml:space="preserve"><value>Browse the license and notice text for third-party components used by Kiritori.</value></data>
+  <data name="LicenseDialog.Search" xml:space="preserve"><value>Search names, licenses and text</value></data>
+  <data name="LicenseDialog.Filter" xml:space="preserve"><value>License type</value></data>
+  <data name="LicenseDialog.Components" xml:space="preserve"><value>Third-party components</value></data>
+  <data name="LicenseDialog.OpenProject" xml:space="preserve"><value>Project website</value></data>
+  <data name="LicenseDialog.OpenLicense" xml:space="preserve"><value>License website</value></data>
+  <data name="LicenseDialog.Document" xml:space="preserve"><value>License and notice text</value></data>
+  <data name="LicenseDialog.Close" xml:space="preserve"><value>Close</value></data>
+  <data name="LicenseDialog.Save" xml:space="preserve"><value>Save as…</value></data>
+  <data name="LicenseDialog.Copy" xml:space="preserve"><value>Copy text</value></data>
+  <data name="LicenseDialog.Wrap" xml:space="preserve"><value>Wrap lines</value></data>
+  <data name="LicenseDialog.All" xml:space="preserve"><value>All licenses</value></data>
+  <data name="LicenseDialog.Count" xml:space="preserve"><value>{0} of {1} components</value></data>
+  <data name="LicenseDialog.Unavailable" xml:space="preserve"><value>License catalog unavailable</value></data>
+  <data name="LicenseDialog.UnavailableDetail" xml:space="preserve"><value>The embedded third-party license catalog could not be loaded.</value></data>
+  <data name="LicenseDialog.NoResults" xml:space="preserve"><value>No matching components</value></data>
+  <data name="LicenseDialog.NoResultsDetail" xml:space="preserve"><value>Try changing the search or license filter.</value></data>
+  <data name="LicenseDialog.LicenseLabel" xml:space="preserve"><value>License: </value></data>
+  <data name="LicenseDialog.ProjectLabel" xml:space="preserve"><value>Project: </value></data>
+  <data name="LicenseDialog.LicenseUrlLabel" xml:space="preserve"><value>License URL: </value></data>
+  <data name="LicenseDialog.OpenFailed" xml:space="preserve"><value>Could not open the website.</value></data>
+  <data name="LicenseDialog.Copied" xml:space="preserve"><value>Copied.</value></data>
+  <data name="LicenseDialog.CopyFailed" xml:space="preserve"><value>Could not copy text.</value></data>
+  <data name="LicenseDialog.SaveTitle" xml:space="preserve"><value>Save license and notice text</value></data>
+  <data name="LicenseDialog.FileFilter" xml:space="preserve"><value>Text file (*.txt)|*.txt|All files (*.*)|*.*</value></data>
+  <data name="LicenseDialog.Saved" xml:space="preserve"><value>Saved.</value></data>
+  <data name="LicenseDialog.SaveFailed" xml:space="preserve"><value>Could not save the file.</value></data>
+  <data name="LicenseDialog.OptionalOffered" xml:space="preserve"><value>Optional · Not installed</value></data>
+  <data name="LicenseDialog.OptionalManaged" xml:space="preserve"><value>Optional · Managed</value></data>
+  <data name="LicenseDialog.OptionalDisabled" xml:space="preserve"><value>Optional · Disabled</value></data>
+  <data name="LicenseDialog.OptionalExternal" xml:space="preserve"><value>External configuration</value></data>
+  <data name="LicenseDialog.OptionalLegacy" xml:space="preserve"><value>Older or different registration</value></data>
+  <data name="LicenseDialog.OptionalUnverified" xml:space="preserve"><value>Unverified</value></data>
+  <data name="LicenseDialog.OptionalOfferedDetail" xml:space="preserve"><value>FFmpeg is an optional download and is not installed. The license and source below apply only to the available Kiritori package.</value></data>
+  <data name="LicenseDialog.OptionalManagedDetail" xml:space="preserve"><value>The installed Kiritori-managed FFmpeg files match the current package. The license and corresponding source below apply to this package.</value></data>
+  <data name="LicenseDialog.OptionalDisabledDetail" xml:space="preserve"><value>The installed Kiritori-managed FFmpeg files match the current package, but the module is disabled. The license and corresponding source below apply to this package.</value></data>
+  <data name="LicenseDialog.OptionalExternalDetail" xml:space="preserve"><value>An external or invalid executable path is configured. Neither its binary nor its license has been verified. The current Kiritori package license and corresponding source are not attributed to that executable.</value></data>
+  <data name="LicenseDialog.OptionalLegacyDetail" xml:space="preserve"><value>The registered package differs from the current Kiritori package. Its registered version is not a verified binary version. The current license and corresponding source are not attributed to it.</value></data>
+  <data name="LicenseDialog.OptionalUnverifiedDetail" xml:space="preserve"><value>The optional module or its attribution could not be verified. Current package source and license are withheld to avoid incorrect attribution.</value></data>
+  <data name="LicenseDialog.OpenSource" xml:space="preserve"><value>Corresponding source</value></data>
+  <data name="LicenseDialog.SourceLabel" xml:space="preserve"><value>Corresponding source: </value></data>
+  <data name="LicenseDialog.Incomplete" xml:space="preserve"><value>LICENSE OR NOTICE TEXT UNAVAILABLE</value></data>
+  <data name="LicenseDialog.MissingLicense" xml:space="preserve"><value>The embedded license text could not be read.</value></data>
+  <data name="LicenseDialog.MissingNotice" xml:space="preserve"><value>The declared embedded notice text could not be read.</value></data>
+  <data name="LicenseDialog.ExportUnavailable" xml:space="preserve"><value>Copy and save are unavailable for incomplete text.</value></data>
+  <data name="LicenseDialog.PreviousAttribution" xml:space="preserve"><value>Previously bundled attribution; not the version-specific upstream license file.</value></data>
+  <data name="LicenseDialog.LicenseOrigin" xml:space="preserve"><value>License text source: </value></data>
+  <data name="LicenseDialog.NoticeOrigin" xml:space="preserve"><value>Additional text source: </value></data>
+  <data name="Capture.FixedSize.Custom" xml:space="preserve"><value>Custom</value></data>
+  <data name="Capture.FixedSize.Height" xml:space="preserve"><value>H</value></data>
+  <data name="Capture.FixedSize.Preset" xml:space="preserve"><value>Preset</value></data>
+  <data name="Capture.FixedSize.Remember" xml:space="preserve"><value>Remember this size</value></data>
+  <data name="Capture.FixedSize.Title" xml:space="preserve"><value>Fixed-size Capture</value></data>
+  <data name="Capture.FixedSize.Width" xml:space="preserve"><value>W</value></data>
+  <data name="FileDialog.OpenImage" xml:space="preserve"><value>Open image</value></data>
+  <data name="FileDialog.OpenImageFilter" xml:space="preserve"><value>Image files|*.png;*.PNG;*.jpg;*.JPG;*.jpeg;*.JPEG;*.gif;*.GIF;*.bmp;*.BMP|All files|*.*</value></data>
+  <data name="FileDialog.SaveImage" xml:space="preserve"><value>Select a path to save the image</value></data>
+  <data name="FileDialog.SaveImageFilter" xml:space="preserve"><value>PNG image (*.png)|*.png|JPEG image (white background for transparency) (*.jpg;*.jpeg)|*.jpg;*.jpeg|BMP image (white background for transparency) (*.bmp)|*.bmp</value></data>
+  <data name="FileDialog.SaveFormatMismatch" xml:space="preserve"><value>The selected file type requires {0}. Change the filename extension or select the matching file type.</value></data>
+  <data name="FileDialog.SaveFormatUnsupported" xml:space="preserve"><value>Choose a PNG, JPEG or BMP image (.png, .jpg, .jpeg or .bmp).</value></data>
+  <data name="History.Dialog.DeleteFailed" xml:space="preserve"><value>Failed to delete history.</value></data>
+  <data name="Menu.OpacityPercent" xml:space="preserve"><value>Opacity {0}%</value></data>
+  <data name="Menu.OpenFrameAsSnap" xml:space="preserve"><value>Open current frame as SnapWindow</value></data>
+  <data name="Menu.RenderAdaptive" xml:space="preserve"><value>Adaptive hash throttle (experimental)</value></data>
+  <data name="Menu.RenderLowCopy" xml:space="preserve"><value>Low-copy GDI (experimental)</value></data>
+  <data name="Menu.SaveCurrentFrame" xml:space="preserve"><value>Save current frame</value></data>
+  <data name="Menu.ZoomPercent" xml:space="preserve"><value>Size {0}%</value></data>
+  <data name="Overlay.Backend" xml:space="preserve"><value>CAPTURE: {0}</value></data>
+  <data name="Overlay.Closed" xml:space="preserve"><value>Closed</value></data>
+  <data name="Overlay.Copied" xml:space="preserve"><value>Copied</value></data>
+  <data name="Overlay.CopyFailed" xml:space="preserve"><value>Could not copy</value></data>
+  <data name="Overlay.EditedInPaint" xml:space="preserve"><value>Edited in Paint</value></data>
+  <data name="Overlay.Fit" xml:space="preserve"><value>Fit {0}x{1}px  ({2}%)</value></data>
+  <data name="Overlay.FrameOpened" xml:space="preserve"><value>FRAME OPENED</value></data>
+  <data name="Overlay.FrameSaved" xml:space="preserve"><value>FRAME SAVED</value></data>
+  <data name="Overlay.GifSaveFailed" xml:space="preserve"><value>GIF SAVE FAILED</value></data>
+  <data name="Overlay.GifSaved" xml:space="preserve"><value>GIF SAVED</value></data>
+  <data name="Overlay.GpuError" xml:space="preserve"><value>GPU ERROR - USING GDI</value></data>
+  <data name="Overlay.GpuUnavailable" xml:space="preserve"><value>GPU UNAVAILABLE - USING GDI</value></data>
+  <data name="Overlay.Height" xml:space="preserve"><value>Height {0}px  ({1}%)</value></data>
+  <data name="Overlay.HoverOff" xml:space="preserve"><value>Hover highlight: Off</value></data>
+  <data name="Overlay.HoverOn" xml:space="preserve"><value>Hover highlight: On</value></data>
+  <data name="Overlay.LivePreview" xml:space="preserve"><value>LIVE PREVIEW KIRITORI</value></data>
+  <data name="Overlay.Loaded" xml:space="preserve"><value>Loaded</value></data>
+  <data name="Overlay.MaxFps" xml:space="preserve"><value>MAX FPS {0}</value></data>
+  <data name="Overlay.MaxFpsUnlimited" xml:space="preserve"><value>MAX FPS UNLIMITED</value></data>
+  <data name="Overlay.Minimized" xml:space="preserve"><value>Minimized</value></data>
+  <data name="Overlay.NoFrame" xml:space="preserve"><value>NO FRAME</value></data>
+  <data name="Overlay.NoGifFrames" xml:space="preserve"><value>NO GIF FRAMES</value></data>
+  <data name="Overlay.NoMainWindow" xml:space="preserve"><value>NO MAIN WINDOW</value></data>
+  <data name="Overlay.NoOcrImage" xml:space="preserve"><value>No image for OCR</value></data>
+  <data name="Overlay.OcrCopied" xml:space="preserve"><value>OCR result copied</value></data>
+  <data name="Overlay.OcrFailed" xml:space="preserve"><value>OCR failed</value></data>
+  <data name="Overlay.OcrNotDetected" xml:space="preserve"><value>No text detected</value></data>
+  <data name="Overlay.Opacity" xml:space="preserve"><value>Opacity {0}%</value></data>
+  <data name="Overlay.OpenFrameFailed" xml:space="preserve"><value>OPEN FRAME FAILED</value></data>
+  <data name="Overlay.OriginalCopied" xml:space="preserve"><value>Original copied</value></data>
+  <data name="Overlay.Paused" xml:space="preserve"><value>PAUSED</value></data>
+  <data name="Overlay.PausedFrameOpened" xml:space="preserve"><value>PAUSED FRAME OPENED</value></data>
+  <data name="Overlay.PositionReset" xml:space="preserve"><value>POSITION RESET</value></data>
+  <data name="Overlay.PreparingRecording" xml:space="preserve"><value>PREPARING REC</value></data>
+  <data name="Overlay.Printed" xml:space="preserve"><value>Printed</value></data>
+  <data name="Overlay.Recording" xml:space="preserve"><value>RECORDING</value></data>
+  <data name="Overlay.RecordingFailed" xml:space="preserve"><value>REC FAILED</value></data>
+  <data name="Overlay.RecordingSaved" xml:space="preserve"><value>REC SAVED</value></data>
+  <data name="Overlay.RecordingStopped" xml:space="preserve"><value>STOP RECORDING</value></data>
+  <data name="Overlay.RenderAdaptive" xml:space="preserve"><value>RENDERING: ADAPTIVE HASH</value></data>
+  <data name="Overlay.RenderAlways" xml:space="preserve"><value>RENDERING: ALWAYS DRAW</value></data>
+  <data name="Overlay.RenderHash" xml:space="preserve"><value>RENDERING: HASH-SKIP</value></data>
+  <data name="Overlay.RenderLowCopy" xml:space="preserve"><value>RENDERING: LOW-COPY GDI</value></data>
+  <data name="Overlay.ResetLocation" xml:space="preserve"><value>Location reset</value></data>
+  <data name="Overlay.Resumed" xml:space="preserve"><value>RESUMED</value></data>
+  <data name="Overlay.SaveFailed" xml:space="preserve"><value>Could not save</value></data>
+  <data name="Overlay.SaveFrameFailed" xml:space="preserve"><value>SAVE FRAME FAILED</value></data>
+  <data name="Overlay.Saved" xml:space="preserve"><value>Saved</value></data>
+  <data name="Overlay.SavingGif" xml:space="preserve"><value>SAVING GIF</value></data>
+  <data name="Overlay.ShadowOff" xml:space="preserve"><value>DROP SHADOW DISABLED</value></data>
+  <data name="Overlay.ShadowOn" xml:space="preserve"><value>DROP SHADOW ENABLED</value></data>
+  <data name="Overlay.Shown" xml:space="preserve"><value>Shown</value></data>
+  <data name="Overlay.SnapShadowOff" xml:space="preserve"><value>Shadow: Off</value></data>
+  <data name="Overlay.SnapShadowOn" xml:space="preserve"><value>Shadow: On</value></data>
+  <data name="Overlay.StatsOff" xml:space="preserve"><value>STATS OFF</value></data>
+  <data name="Overlay.StatsOn" xml:space="preserve"><value>STATS ON</value></data>
+  <data name="Overlay.TitleBarHidden" xml:space="preserve"><value>TITLE BAR HIDDEN</value></data>
+  <data name="Overlay.TitleBarShown" xml:space="preserve"><value>TITLE BAR SHOWN</value></data>
+  <data name="Overlay.TopMostOff" xml:space="preserve"><value>Always on top: Off</value></data>
+  <data name="Overlay.TopMostOn" xml:space="preserve"><value>Always on top</value></data>
+  <data name="Overlay.Width" xml:space="preserve"><value>Width {0}px  ({1}%)</value></data>
+  <data name="Overlay.Zoom" xml:space="preserve"><value>Zoom {0}%</value></data>
+  <data name="Startup.FolderTitle" xml:space="preserve"><value>Startup Folder</value></data>
+  <data name="Startup.OpenFolderFailed" xml:space="preserve"><value>Could not open Startup folder.</value></data>
+  <data name="Startup.OpenSettingsFailed" xml:space="preserve"><value>Could not open Windows Settings.&#10;Please open 'Settings &gt; Apps &gt; Startup' manually and enable Kiritori.</value></data>
+  <data name="Startup.SettingsTitle" xml:space="preserve"><value>Startup Settings</value></data>
+  <data name="Toast.CaptureSaved" xml:space="preserve"><value>Capture saved</value></data>
+  <data name="History.Action.Open" xml:space="preserve"><value>Open</value></data>
+  <data name="ColorPreset.Custom" xml:space="preserve"><value>(Custom)</value></data>
+  <data name="ColorPreset.Transparent" xml:space="preserve"><value>Transparent (0%)</value></data>
+  <data name="ColorPreset.Dark" xml:space="preserve"><value>Dark ({0}%)</value></data>
+  <data name="ColorPreset.Light" xml:space="preserve"><value>Light ({0}%)</value></data>
+  <data name="Setting.Display.UpgradeRequired" xml:space="preserve"><value>Settings migration required</value></data>
+  <data name="Setting.Display.UiTheme" xml:space="preserve"><value>Application theme</value></data>
+  <data name="Setting.Display.LivePreviewShowTitlebar" xml:space="preserve"><value>Show the Live Preview title bar</value></data>
+  <data name="Overlay.CaptureSourceChanged" xml:space="preserve"><value>Display changed. Select capture area again.</value></data>
+  <data name="Overlay.PreviewPausedRecording" xml:space="preserve"><value>PREVIEW PAUSED · RECORDING</value></data>
+  <data name="Overlay.RecordingNoCurrentFrame" xml:space="preserve"><value>No current capture frame. Try again.</value></data>
+  <data name="Overlay.CaptureUnavailable" xml:space="preserve"><value>Capture unavailable. Select the capture area again.</value></data>
+  <data name="Overlay.RecordingRecovered" xml:space="preserve"><value>RECOVERED RECORDING</value></data>
+  <data name="Shutdown.RecordingStillSaving" xml:space="preserve"><value>Recordings are still being saved. Keep waiting? Choosing No exits without completing pending recordings.</value></data>
+  <data name="Shutdown.RecordingRecoveredPaths" xml:space="preserve"><value>Completed recordings were saved to these recovery files:</value></data>
+  <data name="Shutdown.RecordingIncomplete" xml:space="preserve"><value>A recording could not be saved. Check the recording folder and logs.</value></data>
+  <data name="History.Menu.RetryOcr" xml:space="preserve"><value>Run OCR again</value></data>
+  <data name="History.Menu.RunOcrUsing" xml:space="preserve"><value>Run OCR using...</value></data>
+  <data name="History.Detail.CopySingleLine" xml:space="preserve"><value>Copy as single line</value></data>
+  <data name="OcrEnhanced.Title" xml:space="preserve"><value>PaddleOCR (preview)</value></data>
+  <data name="OcrEnhanced.Description" xml:space="preserve"><value>Optional offline OCR for mixed Japanese and English text. Windows OCR remains the default. Select PaddleOCR from the history item menu.</value></data>
+  <data name="OcrEnhanced.Import" xml:space="preserve"><value>Install from ZIP…</value></data>
+  <data name="OcrEnhanced.Remove" xml:space="preserve"><value>Uninstall</value></data>
+  <data name="OcrEnhanced.Installed" xml:space="preserve"><value>Installed · {0}</value></data>
+  <data name="OcrEnhanced.NotInstalled" xml:space="preserve"><value>Not installed · {0}</value></data>
+  <data name="OcrEnhanced.Busy" xml:space="preserve"><value>Checking package…</value></data>
+  <data name="OcrEnhanced.Run" xml:space="preserve"><value>Run with PaddleOCR</value></data>
+  <data name="OcrEnhanced.RemoveConfirm" xml:space="preserve"><value>Remove the optional PaddleOCR module? Windows OCR will remain available.</value></data>
+  <data name="OcrEnhanced.Failed" xml:space="preserve"><value>Could not complete the optional OCR module operation. Use a package built for this version.</value></data>
+  <data name="OcrGlm.Title" xml:space="preserve"><value>GLM-OCR (preview)</value></data>
+  <data name="OcrGlm.Description" xml:space="preserve"><value>Optional offline high-accuracy text recognition. Windows OCR remains the default. Select GLM-OCR from the history item menu. About 1.5 GB download and installation; 3 GB free space recommended for installation. x64 Windows, Vulkan GPU recommended. CPU mode is much slower. Generated text may include wrong characters, extra formatting or line breaks; review before use. Text only, up to 4 megapixels.</value></data>
+  <data name="OcrGlm.RemoveConfirm" xml:space="preserve"><value>Remove the optional GLM-OCR module? Windows OCR will remain available.</value></data>
+  <data name="OcrGlm.Run" xml:space="preserve"><value>Run with GLM-OCR (preview)</value></data>
+  <data name="OcrGlm.Gpu" xml:space="preserve"><value>GPU (recommended)</value></data>
+  <data name="OcrGlm.Cpu" xml:space="preserve"><value>CPU (slow)</value></data>
+  <data name="OcrGlm.Result" xml:space="preserve"><value>GLM-OCR result (preview)</value></data>
+  <data name="OcrGlm.ResultWarning" xml:space="preserve"><value>Review the generated text. It may contain incorrect characters, extra formatting or line breaks. Your previous OCR text is kept unless you choose Use result.</value></data>
+  <data name="OcrGlm.Close" xml:space="preserve"><value>Close</value></data>
+  <data name="OcrGlm.Use" xml:space="preserve"><value>Use result</value></data>
+  <data name="OcrGlm.Copy" xml:space="preserve"><value>Copy text</value></data>
+  <data name="OcrGlm.CopyFailed" xml:space="preserve"><value>Could not copy the result.</value></data>
+  <data name="OcrGlm.Failed" xml:space="preserve"><value>GLM-OCR could not complete recognition. Check the installed module, image size, or GPU support. Try CPU mode if necessary.</value></data>
+  <data name="History.Menu.OcrRunning" xml:space="preserve"><value>Recognizing…</value></data>
+  <data name="Extensions.InstallDialog.DownloadAmount" xml:space="preserve"><value>Downloading… {0} / {1}</value></data>
+  <data name="OcrEnhanced.DownloadUnavailable" xml:space="preserve"><value>This package has not been published yet. You can install the verified local ZIP instead.</value></data>
+  <data name="OcrEnhanced.NotEnoughSpace" xml:space="preserve"><value>Not enough free space to download and install this module.</value></data>
+  <data name="OcrEnhanced.DownloadSize" xml:space="preserve"><value>Download size: {0}</value></data>
+  <data name="OcrEnhanced.Install" xml:space="preserve"><value>Install</value></data>
+  <data name="OcrEnhanced.Reinstall" xml:space="preserve"><value>Reinstall</value></data>
+  <data name="OcrEnhanced.UpdateAvailable" xml:space="preserve"><value>Previous package {0} · Available {1}</value></data>
+  <data name="TextSelection.Enter" xml:space="preserve"><value>Select text</value></data>
+  <data name="TextSelection.Exit" xml:space="preserve"><value>Exit text selection</value></data>
+  <data name="TextSelection.Copy" xml:space="preserve"><value>Copy selected text</value></data>
+  <data name="TextSelection.SelectAll" xml:space="preserve"><value>Select all</value></data>
+  <data name="TextSelection.ReadOnly" xml:space="preserve"><value>Text selection is read-only</value></data>
+  <data name="TextSelection.DoubleClick" xml:space="preserve"><value>Double-click</value></data>
+  <data name="TextSelection.Hint" xml:space="preserve"><value>Drag text · Ctrl+C to copy · Esc to exit</value></data>
+  <data name="TextSelection.Recognizing" xml:space="preserve"><value>Recognizing text… Esc to cancel</value></data>
+  <data name="TextSelection.Mode" xml:space="preserve"><value>Text selection · Esc</value></data>
+  <data name="Nav.StartupFolder" xml:space="preserve"><value>Startup folder</value></data>
+  <data name="Shortcut.ScopeIntro" xml:space="preserve"><value>Select a key assignment to change its shortcut.</value></data>
+  <data name="Shortcut.ColumnAction" xml:space="preserve"><value>Action</value></data>
+  <data name="Shortcut.ColumnKey" xml:space="preserve"><value>Key assignment</value></data>
+  <data name="Shortcut.ExecuteAction" xml:space="preserve"><value>Run {0}</value></data>
+  <data name="Shortcut.TextSelectionScope" xml:space="preserve"><value>Text selection mode</value></data>
+  <data name="Shortcut.TextSelectionScopeNote" xml:space="preserve"><value>These fixed keys apply only while selecting text, not to normal capture window operations.</value></data>
+  <data name="Shortcut.TextSelectionExtend" xml:space="preserve"><value>Extend selection</value></data>
+  <data name="Shortcut.EditHint" xml:space="preserve"><value>Change</value></data>
+  <data name="Privacy.Unknown" xml:space="preserve">
+    <value>Windows capture exclusion could not be verified.</value>
+  </data>
+  <data name="Privacy.ChangeFailed" xml:space="preserve">
+    <value>Could not change or save screen-capture exclusion.</value>
+  </data>
+  <data name="Privacy.RequiredFailed" xml:space="preserve">
+    <value>Windows screen-capture exclusion could not be verified. This preview will close to avoid further exposure. Turn off exclusion for future previews?</value>
+  </data>
 </root>
+
+

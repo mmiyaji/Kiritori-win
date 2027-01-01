@@ -3,6 +3,7 @@
     <TargetFramework>net48</TargetFramework>
     <IsPackable>false</IsPackable>
     <LangVersion>7.3</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NuGetPackageRoot Condition="'$(NuGetPackageRoot)' == ''">$(USERPROFILE)\.nuget\packages\</NuGetPackageRoot>
     <CoverageResultsDirectory>$(MSBuildProjectDirectory)\TestResults\C1Coverage</CoverageResultsDirectory>
     <CoverageRunSettings>$(MSBuildProjectDirectory)\c1.runsettings</CoverageRunSettings>
@@ -15,6 +16,8 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.6.0" />
+    <PackageReference Include="System.Reflection.Metadata" Version="8.0.0" />
+    <PackageReference Include="Microsoft.Windows.SDK.Contracts" Version="10.0.19041.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5">
       <PrivateAssets>all</PrivateAssets>
@@ -28,12 +31,43 @@
 
   <ItemGroup>
     <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Runtime.Serialization" />
+    <Compile Include="..\Kiritori\Services\Updates\ManagedUpdateGate.cs" Link="ProductionSources\ManagedUpdateGate.cs" />
+    <Compile Include="..\Kiritori\Services\Updates\PortableRelease.cs" Link="ProductionSources\PortableRelease.cs" />
+    <Compile Include="..\Kiritori\Services\Updates\PortableReleaseVersion.cs" Link="ProductionSources\PortableReleaseVersion.cs" />
+    <Compile Include="..\Kiritori\Services\Updates\PortableUpdatePreferences.cs" Link="ProductionSources\PortableUpdatePreferences.cs" />
     <Reference Include="System.Drawing" />
+    <Compile Include="..\Kiritori\Services\Ocr\GlmOcrInput.cs" Link="ProductionSources\GlmOcrInput.cs" />
+    <Compile Include="..\Kiritori\Services\Ocr\GlmOcrResponse.cs" Link="ProductionSources\GlmOcrResponse.cs" />
+    <Compile Include="..\Kiritori\Services\Ocr\OcrModuleVersion.cs" Link="ProductionSources\OcrModuleVersion.cs" />
+    <Compile Include="..\Kiritori\Services\Ocr\OcrResult.cs" Link="ProductionSources\OcrResult.cs" />
+    <Compile Include="..\Kiritori\Services\Ocr\OcrSelectionDocument.cs" Link="ProductionSources\OcrSelectionDocument.cs" />
+    <Compile Include="..\Kiritori\Views\SnapWindow\SnapZoomMotion.cs" Link="ProductionSources\SnapZoomMotion.cs" />
+    <Compile Include="..\Kiritori\Services\Ocr\OcrTextFormatter.cs" Link="ProductionSources\OcrTextFormatter.cs" />
+    <Compile Include="..\Kiritori\Services\Ocr\OcrTilePlanner.cs" Link="ProductionSources\OcrTilePlanner.cs" />
+    <Compile Include="..\Kiritori\Views\Capture\DisplayCaptureSnapshot.cs" Link="ProductionSources\DisplayCaptureSnapshot.cs" />
+    <Compile Include="..\Kiritori\Helpers\DpiUtil.cs" Link="ProductionSources\DpiUtil.cs" />
     <Compile Include="..\Kiritori\Views\LiveCapture\LiveFrameEffects.cs" Link="ProductionSources\LiveFrameEffects.cs" />
+    <Compile Include="..\Kiritori\Views\LiveCapture\LiveFrameRate.cs" Link="ProductionSources\LiveFrameRate.cs" />
+    <Compile Include="..\Kiritori\Views\LiveCapture\CaptureSourceIdentity.cs" Link="ProductionSources\CaptureSourceIdentity.cs" />
+    <Compile Include="..\Kiritori\Views\LiveCapture\CaptureExclusionPolicy.cs" Link="ProductionSources\CaptureExclusionPolicy.cs" />
+    <Compile Include="..\Kiritori\Views\LiveCapture\LiveFrameEquality.cs" Link="ProductionSources\LiveFrameEquality.cs" />
+    <Compile Include="..\Kiritori\Services\Recording\GifWriter.cs" Link="ProductionSources\GifWriter.cs" />
     <Compile Include="..\Kiritori\Helpers\Enums.cs" Link="ProductionSources\Enums.cs" />
+    <Compile Include="..\Kiritori\Views\Controls\HotkeyCaptureSession.cs" Link="ProductionSources\HotkeyCaptureSession.cs" />
+    <Compile Include="..\Kiritori\Helpers\GlobalHotkeyTransaction.cs" Link="ProductionSources\GlobalHotkeyTransaction.cs" />
+    <Compile Include="..\Kiritori\Services\History\HistoryPreviewLoader.cs" Link="ProductionSources\HistoryPreviewLoader.cs" />
+    <Compile Include="..\Kiritori\Services\History\HistoryWorkQueue.cs" Link="ProductionSources\HistoryWorkQueue.cs" />
+    <Compile Include="..\Kiritori\Services\History\HistoryIndexCodec.cs" Link="ProductionSources\HistoryIndexCodec.cs" />
+    <Compile Include="..\Kiritori\Helpers\AdvancedSettingsFilter.cs" Link="ProductionSources\AdvancedSettingsFilter.cs" />
+    <Compile Include="..\Kiritori\Helpers\HistorySearchIndex.cs" Link="ProductionSources\HistorySearchIndex.cs" />
+    <Compile Include="..\Kiritori\Helpers\AtomicImageOutput.cs" Link="ProductionSources\AtomicImageOutput.cs" />
+    <Compile Include="..\Kiritori\Services\Settings\UserConfigRecovery.cs" Link="ProductionSources\UserConfigRecovery.cs" />
     <Compile Include="..\Kiritori\Helpers\HotkeyUtil.cs" Link="ProductionSources\HotkeyUtil.cs" />
+    <Compile Include="..\Kiritori\Helpers\WindowShortcutMap.cs" Link="ProductionSources\WindowShortcutMap.cs" />
     <Compile Include="..\Kiritori\Helpers\ImageFileSupport.cs" Link="ProductionSources\ImageFileSupport.cs" />
     <Compile Include="..\Kiritori\Helpers\PathBoundary.cs" Link="ProductionSources\PathBoundary.cs" />
+    <Compile Include="..\Kiritori\Services\Updates\StoreAppUpdate.cs" Link="ProductionSources\StoreAppUpdate.cs" />
   </ItemGroup>
 
   <Target Name="CleanC1CoverageResults">

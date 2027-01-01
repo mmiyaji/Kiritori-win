@@ -11,6 +11,7 @@ using Kiritori;
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("ruhenheim.org")]
 [assembly: AssemblyProduct("Kiritori")]
+[assembly: AssemblyMetadata("Kiritori.UpdateReady", "1")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 
@@ -23,26 +24,3 @@ using Kiritori;
 [assembly: Guid("b5168a0c-efd0-4484-b69f-9c0efb4a9dfe")]
 
 [assembly: NeutralResourcesLanguage("en", UltimateResourceFallbackLocation.MainAssembly)]
-
-// アセンブリのバージョン情報は、以下の 4 つの値で構成されています:
-//
-//      Major Version
-//      Minor Version
-//      Build Number
-//      Revision
-//
-// すべての値を指定するか、下のように '*' を使ってビルドおよびリビジョン番号を
-// 既定値にすることができます:
-// [assembly: AssemblyVersion("1.0.*")]
-// [assembly: AssemblyVersion("1.2.0.0")]
-// [assembly: AssemblyFileVersion("1.2.0.0")]
-#if EMBED_VERSION_INFO
-[assembly: System.Reflection.AssemblyVersion(Kiritori.VersionInfo.AssemblyVersion)]
-[assembly: System.Reflection.AssemblyFileVersion(Kiritori.VersionInfo.FileVersion)]
-[assembly: System.Reflection.AssemblyInformationalVersion(Kiritori.VersionInfo.InformationalVersion)]
-#else
-// 通常ビルド時の既定値（お好みで調整可）
-[assembly: System.Reflection.AssemblyVersion("1.8.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.8.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.8.0")]
-#endif

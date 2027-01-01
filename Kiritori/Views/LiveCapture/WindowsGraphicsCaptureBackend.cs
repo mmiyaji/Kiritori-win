@@ -24,7 +24,7 @@ namespace Kiritori.Views.LiveCapture
     /// The existing WinForms presentation pipeline continues to own Bitmap
     /// frames, which keeps recording/OCR/snapshot behavior compatible.
     /// </summary>
-    internal sealed class WindowsGraphicsCaptureBackend : LiveCaptureBackend
+    internal sealed partial class WindowsGraphicsCaptureBackend : LiveCaptureBackend
     {
         private const uint MonitorDefaultToNearest = 2;
         private static readonly Guid GraphicsCaptureItemGuid =
@@ -33,11 +33,39 @@ namespace Kiritori.Views.LiveCapture
             new Guid("6F15AAF2-D208-4E89-9AB4-489535D34F9C");
 
         private readonly object _sync = new object();
-        private readonly Stopwatch _frameClock = Stopwatch.StartNew();
+        private readonly object _lifecycleSync = new object();
+        private readonly object _rectSync = new object();
+        private readonly object _pendingSync = new object();
+        private readonly FrameRateDeadline _frameDeadline = new FrameRateDeadline(Stopwatch.Frequency);
         private volatile bool _running;
         private volatile int _maxFps = 15;
-        private long _nextFrameTicks;
-        private int _processingFrame;
+        private Direct3D11CaptureFrame _pendingFrame;
+        private bool _processingFrame; // guarded by _pendingSync
+        private int _arrivalsInFlight;
+        private long _lastOfferedTimestamp = long.MinValue;
+        private long _latestOfferedSequence, _pendingFrameSequence;
+        private Thread _worker;
+        private int _startClaimed, _cleanupClaimed, _stopRequested;
+        private bool _workerOwnsCleanup; // guarded by _pendingSync; never reset after a successful start
+        private int _failureSignaled;
+        private CaptureSourceIdentity _sourceIdentity;
+        internal CaptureSourceIdentity SourceIdentity { set => _sourceIdentity = value; }
+        internal bool SourceStillMatches()
+        {
+            return _sourceIdentity != null && _sourceIdentity.Matches(ResolvePhysical());
+        }
+
+        internal bool IsCaptureRunning => _running && Volatile.Read(ref _failureSignaled) == 0;
+        internal long LatestOfferedSequence { get { lock (_pendingSync) return _latestOfferedSequence; } }
+        internal bool SourceFramePending
+        {
+            get { lock (_pendingSync) return _pendingFrame != null || _processingFrame || Volatile.Read(ref _arrivalsInFlight) != 0; }
+        }
+
+        private Rectangle ResolvePhysical()
+        {
+            lock (_rectSync) return !_captureRectPhysical.IsEmpty ? _captureRectPhysical : _captureRect;
+        }
 
         private Rectangle _captureRect;
         private Rectangle _captureRectPhysical;
@@ -58,20 +86,30 @@ namespace Kiritori.Views.LiveCapture
 
         public Rectangle CaptureRect
         {
-            get { lock (_sync) return _captureRect; }
-            set { lock (_sync) _captureRect = value; }
+            get { lock (_rectSync) return _captureRect; }
+            set { lock (_rectSync) _captureRect = value; }
         }
 
         public Rectangle CaptureRectPhysical
         {
-            get { lock (_sync) return _captureRectPhysical; }
-            set { lock (_sync) _captureRectPhysical = value; }
+            get { lock (_rectSync) return _captureRectPhysical; }
+            set { lock (_rectSync) _captureRectPhysical = value; }
         }
 
         public int MaxFps
         {
             get => _maxFps;
-            set => _maxFps = value;
+            set
+            {
+                int fps = LiveFrameDemand.NormalizePreviewFps(value);
+                lock (_pendingSync)
+                {
+                    if (fps == _maxFps) return;
+                    _maxFps = fps;
+                    _frameDeadline.Reset();
+                    Monitor.PulseAll(_pendingSync);
+                }
+            }
         }
 
         public static bool IsSupported()
@@ -117,12 +155,16 @@ namespace Kiritori.Views.LiveCapture
 
         public void Start()
         {
+            lock (_lifecycleSync)
             lock (_sync)
             {
                 if (_running) return;
-                Rectangle physical = !_captureRectPhysical.IsEmpty
-                    ? _captureRectPhysical
-                    : DpiUtil.LogicalToPhysical(_captureRect);
+                // Instances are one-shot; a retired worker can never tear down
+                // resources belonging to a subsequent capture session.
+                if (Interlocked.CompareExchange(ref _startClaimed, 1, 0) != 0 ||
+                    Volatile.Read(ref _stopRequested) != 0)
+                    throw new InvalidOperationException("GPU capture backend has already been retired.");
+                Rectangle physical = ResolvePhysical();
                 if (!CanCapture(physical, out string reason))
                     throw new NotSupportedException(reason);
 
@@ -131,6 +173,8 @@ namespace Kiritori.Views.LiveCapture
                 if (!TryGetMonitorRect(_monitor, out _monitorRect))
                     throw new InvalidOperationException("Failed to read monitor bounds.");
 
+                if (_sourceIdentity == null) _sourceIdentity = CaptureSourceIdentity.Capture(physical);
+                if (!_sourceIdentity.Matches(physical)) throw new CaptureSourceChangedException();
                 CreateDevice();
                 _item = CreateItemForMonitor(_monitor);
                 _item.Closed += OnCaptureItemClosed;
@@ -139,37 +183,91 @@ namespace Kiritori.Views.LiveCapture
                 _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
                     _winRtDevice,
                     DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                    2,
+                    3, // worker + latest pending + next arriving frame
                     _item.Size);
                 _framePool.FrameArrived += OnFrameArrived;
                 _session = _framePool.CreateCaptureSession(_item);
                 try { _session.IsCursorCaptureEnabled = false; } catch { }
-                _running = true;
-                _nextFrameTicks = 0;
-                _session.StartCapture();
+                try
+                {
+                    lock (_pendingSync)
+                    {
+                        if (Volatile.Read(ref _stopRequested) != 0)
+                            throw new InvalidOperationException("GPU capture was stopped during setup.");
+                        _running = true;
+                        _frameDeadline.Reset();
+                        _lastOfferedTimestamp = long.MinValue;
+                        Interlocked.Exchange(ref _failureSignaled, 0);
+                        _worker = new Thread(CaptureWorker) { IsBackground = true, Name = "WgcCaptureBackend" };
+                        _workerOwnsCleanup = true;
+                        try { _worker.Start(); }
+                        catch { _workerOwnsCleanup = false; throw; }
+                    }
+                    if (Volatile.Read(ref _stopRequested) != 0)
+                        throw new InvalidOperationException("GPU capture was stopped during setup.");
+                    _session.StartCapture();
+                }
+                catch
+                {
+                    Stop();
+                    throw;
+                }
             }
         }
 
         public void Stop()
         {
-            lock (_sync)
+            // Detach delivery immediately. The capture worker owns teardown;
+            // UI close/switch must not wait on a GPU Map or WinRT Dispose.
+            bool workerOwnsCleanup;
+            lock (_pendingSync)
             {
-                if (!_running && _framePool == null && _device == null) return;
+                Interlocked.Exchange(ref _stopRequested, 1);
                 _running = false;
-                if (_framePool != null)
-                    _framePool.FrameArrived -= OnFrameArrived;
-                if (_item != null)
-                    _item.Closed -= OnCaptureItemClosed;
-                SafeDispose(ref _session);
-                SafeDispose(ref _framePool);
-                _item = null;
-                SafeDispose(ref _stagingTexture);
-                SafeDispose(ref _winRtDevice);
-                SafeDispose(ref _context);
-                SafeDispose(ref _device);
-                _monitorRect = Rectangle.Empty;
-                _monitor = IntPtr.Zero;
-                _frameWidth = _frameHeight = 0;
+                workerOwnsCleanup = _workerOwnsCleanup;
+                Monitor.PulseAll(_pendingSync);
+            }
+            // Start may have failed before its worker was launched.
+            if (!workerOwnsCleanup && Interlocked.CompareExchange(ref _cleanupClaimed, 1, 0) == 0)
+                ThreadPool.QueueUserWorkItem(_ => CleanupNativeResources());
+        }
+
+        private void CleanupNativeResources()
+        {
+            lock (_lifecycleSync)
+            {
+                Direct3D11CaptureFrame pending;
+                lock (_pendingSync)
+                {
+                    _running = false;
+                    pending = _pendingFrame; _pendingFrame = null;
+                }
+                SafeDispose(ref pending);
+                CompleteDirectRequestsOnStop();
+                GraphicsCaptureSession session;
+                Direct3D11CaptureFramePool pool;
+                lock (_sync)
+                {
+                    session = _session; _session = null;
+                    pool = _framePool; _framePool = null;
+                    try { if (pool != null) pool.FrameArrived -= OnFrameArrived; } catch { }
+                    try { if (_item != null) _item.Closed -= OnCaptureItemClosed; } catch { }
+                    _item = null;
+                }
+                // No callback waits on the native-resource lock while closing.
+                SafeDispose(ref session);
+                SafeDispose(ref pool);
+                lock (_sync)
+                {
+                    SafeDispose(ref _stagingTexture);
+                    SafeDispose(ref _winRtDevice);
+                    SafeDispose(ref _context);
+                    SafeDispose(ref _device);
+                    _monitorRect = Rectangle.Empty;
+                    _monitor = IntPtr.Zero;
+                    _frameWidth = _frameHeight = 0;
+                }
+                _worker = null;
             }
         }
 
@@ -201,95 +299,163 @@ namespace Kiritori.Views.LiveCapture
 
         private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
         {
-            if (!_running) return;
-            using (Direct3D11CaptureFrame frame = sender.TryGetNextFrame())
+            if (!IsCaptureRunning) return;
+            Interlocked.Increment(ref _arrivalsInFlight);
+            Direct3D11CaptureFrame acquired = null;
+            Direct3D11CaptureFrame retired = null;
+            try
             {
-                if (frame == null || !_running || !ShouldProcessFrame()) return;
-                if (Interlocked.Exchange(ref _processingFrame, 1) != 0) return;
-                try
+                acquired = sender.TryGetNextFrame();
+                if (acquired == null) return;
+                long timestamp = acquired.SystemRelativeTime.Ticks;
+                lock (_pendingSync)
                 {
-                    Bitmap bitmap;
-                    lock (_sync)
-                    {
-                        if (!_running) return;
-                        if (frame.ContentSize.Width != _frameWidth || frame.ContentSize.Height != _frameHeight)
-                        {
-                            _frameWidth = frame.ContentSize.Width;
-                            _frameHeight = frame.ContentSize.Height;
-                            _framePool.Recreate(
-                                _winRtDevice,
-                                DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                                2,
-                                frame.ContentSize);
-                            TryGetMonitorRect(_monitor, out _monitorRect);
-                        }
-                        bitmap = CopyCropToBitmap(frame);
-                    }
-                    if (bitmap == null) return;
-
-                    var handler = FrameArrived;
-                    if (handler == null)
-                    {
-                        bitmap.Dispose();
-                        return;
-                    }
-
-                    try
-                    {
-                        handler(new LiveCaptureFrameEventArgs(bitmap, true));
-                        bitmap = null;
-                    }
-                    finally
-                    {
-                        bitmap?.Dispose();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    if (_running)
-                    {
-                        Log.Warn("GPU capture frame failed: " + ex.Message, "LivePreview");
-                        CaptureFailed?.Invoke(ex);
-                    }
-                }
-                finally
-                {
-                    Interlocked.Exchange(ref _processingFrame, 0);
+                    if (!IsCaptureRunning || !ReferenceEquals(sender, _framePool) ||
+                        timestamp < _lastOfferedTimestamp) return;
+                    // Latest-slot replacement, not event-time dropping: retain
+                    // one final changed frame even if WGC emits no further event.
+                    _lastOfferedTimestamp = timestamp;
+                    _pendingFrameSequence = ++_latestOfferedSequence;
+                    retired = _pendingFrame;
+                    _pendingFrame = acquired;
+                    acquired = null;
+                    Monitor.PulseAll(_pendingSync);
                 }
             }
+            catch (Exception ex) { ReportCaptureFailure(ex); }
+            finally
+            {
+                SafeDispose(ref acquired);
+                SafeDispose(ref retired);
+                Interlocked.Decrement(ref _arrivalsInFlight);
+            }
+        }
+
+        private Direct3D11CaptureFrame WaitForPendingFrame(out long sequence)
+        {
+            sequence = 0;
+            lock (_pendingSync)
+            {
+                while (IsCaptureRunning)
+                {
+                    if (DirectCommandsReadyLocked()) return null;
+                    if (_pendingFrame != null)
+                    {
+                        int fps = _maxFps;
+                        long now = Stopwatch.GetTimestamp();
+                        if (_frameDeadline.TryTake(now, fps))
+                        {
+                            var result = _pendingFrame;
+                            sequence = _pendingFrameSequence;
+                            _pendingFrame = null;
+                            _processingFrame = true;
+                            return result;
+                        }
+                        Monitor.Wait(_pendingSync, DirectRetryWaitLocked(Math.Max(1, _frameDeadline.DelayMilliseconds(now, fps)), rawPending: true));
+                    }
+                    else
+                    {
+                        if (DirectRetryReadyLocked()) return null;
+                        Monitor.Wait(_pendingSync, DirectRetryWaitLocked(Timeout.Infinite));
+                    }
+                }
+                return null;
+            }
+        }
+
+        private void CaptureWorker()
+        {
+            try
+            {
+                while (IsCaptureRunning)
+                {
+                    using (var frame = WaitForPendingFrame(out long sequence))
+                    {
+                        if (frame == null) { if (!IsCaptureRunning) break; ProcessDirectCommands(); continue; }
+                        try { ProcessFrame(frame, sequence); }
+                        finally { lock (_pendingSync) _processingFrame = false; }
+                    }
+                }
+            }
+            catch (Exception ex) { ReportCaptureFailure(ex); }
+            finally
+            {
+                ReleaseDirectWorkerResources();
+                if (Interlocked.CompareExchange(ref _cleanupClaimed, 1, 0) == 0)
+                    CleanupNativeResources();
+            }
+        }
+
+        private void ProcessFrame(Direct3D11CaptureFrame frame, long sourceSequence)
+        {
+            Bitmap bitmap = null;
+            bool directHandled = false;
+            lock (_sync)
+            {
+                if (!IsCaptureRunning) return;
+                var physical = ResolvePhysical();
+                NativeRect nativeRect = ToNativeRect(physical);
+                IntPtr monitor = MonitorFromRect(ref nativeRect, MonitorDefaultToNearest);
+                if (monitor != _monitor || !TryGetMonitorRect(monitor, out Rectangle currentRect) ||
+                    currentRect != _monitorRect || !currentRect.Contains(physical))
+                    throw new CaptureSourceChangedException();
+                // A monitor crop needs the same physical coordinate space as
+                // its selection. A different-sized surface is not proof that
+                // resizing the pool changes those coordinates safely.
+                if (frame.ContentSize.Width != _frameWidth || frame.ContentSize.Height != _frameHeight ||
+                    frame.ContentSize.Width != _monitorRect.Width || frame.ContentSize.Height != _monitorRect.Height)
+                    throw new CaptureUnavailableException("GPU capture returned a changed surface size.");
+                if (_directEnabled) directHandled = TryProcessDirectFrame(frame, physical, sourceSequence);
+                if (!directHandled) { bitmap = CopyCropToBitmap(frame); if (bitmap != null) Interlocked.Increment(ref _cpuBitmapFrameCount); }
+                if (!directHandled && !_sourceIdentity.Matches(physical))
+                {
+                    bitmap?.Dispose();
+                    throw new CaptureSourceChangedException();
+                }
+            }
+            if (directHandled) { NotifyDirectPresented(); return; }
+            if (bitmap == null) throw new CaptureUnavailableException("GPU capture returned an invalid crop.");
+            try
+            {
+                var handler = FrameArrived;
+                if (!IsCaptureRunning || handler == null) return;
+                var published = bitmap;
+                bitmap = null;
+                handler(new LiveCaptureFrameEventArgs(published, true, sourceSequence));
+            }
+            finally { bitmap?.Dispose(); }
         }
 
         private void OnCaptureItemClosed(GraphicsCaptureItem sender, object args)
+            => ReportCaptureFailure(new CaptureSourceChangedException());
+
+        private void ReportCaptureFailure(Exception error)
         {
-            if (!_running) return;
-            var error = new InvalidOperationException("The GPU capture source was closed.");
-            Log.Warn(error.Message, "LivePreview");
-            CaptureFailed?.Invoke(error);
+            bool deferToDirectWorker;
+            lock (_pendingSync)
+            {
+                if (!_running || Interlocked.Exchange(ref _failureSignaled, 1) != 0) return;
+                // Preserve the last accepted surface before handing a direct
+                // terminal failure to the UI. No new source pixels are read.
+                deferToDirectWorker = _directEnabled && _workerOwnsCleanup;
+                if (deferToDirectWorker) _directTerminalFailure = error;
+                Monitor.PulseAll(_pendingSync);
+            }
+            if (!deferToDirectWorker) NotifyCaptureFailure(error);
         }
 
-        private bool ShouldProcessFrame()
+        private void NotifyCaptureFailure(Exception error)
         {
-            int fps = MaxFps;
-            if (fps <= 0) return true;
-            long now = _frameClock.ElapsedTicks;
-            long interval = Math.Max(1L, Stopwatch.Frequency / fps);
-            while (true)
-            {
-                long next = Interlocked.Read(ref _nextFrameTicks);
-                if (next != 0 && now < next) return false;
-
-                long following = next == 0 ? now + interval : next + interval;
-                if (following <= now) following = now + interval;
-                if (Interlocked.CompareExchange(ref _nextFrameTicks, following, next) == next)
-                    return true;
-            }
+            if (!(error is CaptureSourceChangedException) && !SourceStillMatches())
+                error = new CaptureSourceChangedException();
+            Log.Warn("GPU capture frame failed: " + error.Message, "LivePreview");
+            try { CaptureFailed?.Invoke(error); }
+            catch (Exception ex) { Log.Warn("GPU capture fallback notification failed: " + ex.Message, "LivePreview"); }
         }
 
         private Bitmap CopyCropToBitmap(Direct3D11CaptureFrame frame)
         {
-            Rectangle physical = !_captureRectPhysical.IsEmpty
-                ? _captureRectPhysical
-                : DpiUtil.LogicalToPhysical(_captureRect);
+            Rectangle physical = ResolvePhysical();
             Rectangle crop = new Rectangle(
                 physical.Left - _monitorRect.Left,
                 physical.Top - _monitorRect.Top,

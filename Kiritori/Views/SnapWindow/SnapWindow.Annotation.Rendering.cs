@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 
 namespace Kiritori
@@ -12,6 +12,9 @@ namespace Kiritori
                 if (shape.Kind != AnnotationShapeKind.Arrow)
                 {
                     var rect = getShapeRect(shape, displayRect, sourceSize);
+                    if (IsStrokeKind(shape.Kind))
+                        rect.Inflate(Math.Max(2, (int)Math.Ceiling(shape.StrokeWidth * displayRect.Width / (2d * sourceSize.Width))),
+                            Math.Max(2, (int)Math.Ceiling(shape.StrokeWidth * displayRect.Height / (2d * sourceSize.Height))));
                     if (rect.Width <= 0 || rect.Height <= 0) return;
                     g.DrawRectangle(pen, rect);
                     return;
@@ -21,15 +24,19 @@ namespace Kiritori
                 g.DrawLine(pen, start, end);
             }
 
-            public static void DrawSelectionOverlay(Graphics g, Pen dashPen, Brush handleBrush, Pen handlePen, AnnotationShape shape, Rectangle displayRect, Size sourceSize, Func<AnnotationShape, Rectangle?, Size, Rectangle> getShapeRect, GetShapeLineDelegate getShapeLine, DrawArrowHandleDelegate drawArrowHandle)
+            public static void DrawSelectionOverlay(Graphics g, Pen dashPen, Brush handleBrush, Pen handlePen, AnnotationShape shape, Rectangle displayRect, Size sourceSize, Func<AnnotationShape, Rectangle?, Size, Rectangle> getShapeRect, GetShapeLineDelegate getShapeLine, DrawArrowHandleDelegate drawArrowHandle, int handleRadius)
             {
                 if (shape.Kind != AnnotationShapeKind.Arrow)
                 {
                     var rect = getShapeRect(shape, displayRect, sourceSize);
+                    if (IsStrokeKind(shape.Kind))
+                        rect.Inflate(Math.Max(2, (int)Math.Ceiling(shape.StrokeWidth * displayRect.Width / (2d * sourceSize.Width))),
+                            Math.Max(2, (int)Math.Ceiling(shape.StrokeWidth * displayRect.Height / (2d * sourceSize.Height))));
                     if (rect.Width <= 0 || rect.Height <= 0) return;
                     g.DrawRectangle(dashPen, rect);
 
-                    foreach (var pair in AnnotationShapeHitTester.GetRectangleHandleRects(rect, 4))
+                    if (IsStrokeKind(shape.Kind)) return; // Freehand selection supports moving, not destructive resampling.
+                    foreach (var pair in AnnotationShapeHitTester.GetRectangleHandleRects(rect, handleRadius))
                     {
                         g.FillRectangle(handleBrush, pair.Value);
                         g.DrawRectangle(handlePen, pair.Value);
@@ -45,7 +52,7 @@ namespace Kiritori
 
             public static void DrawShape(Graphics g, AnnotationShape shape, Rectangle? displayRect, Size sourceSize, DrawShapeDelegate drawRectangle, DrawShapeDelegate drawArrow)
             {
-                if (shape.Kind == AnnotationShapeKind.Rectangle)
+                if (IsRectangleLike(shape.Kind))
                 {
                     drawRectangle(g, shape, displayRect, sourceSize);
                     return;
@@ -61,18 +68,25 @@ namespace Kiritori
                 {
                     var rect = getShapeRect(shape, displayRect, sourceSize);
                     if (!isDrawableRect(rect)) return;
-                    if (shape.RectangleStyle != AnnotationRectangleStyle.Outline)
-                        g.FillRectangle(brush, rect);
-                    g.DrawRectangle(pen, rect);
+                    if (shape.Kind == AnnotationShapeKind.Ellipse)
+                    {
+                        if (shape.RectangleStyle != AnnotationRectangleStyle.Outline) g.FillEllipse(brush, rect);
+                        g.DrawEllipse(pen, rect);
+                    }
+                    else
+                    {
+                        if (shape.RectangleStyle != AnnotationRectangleStyle.Outline) g.FillRectangle(brush, rect);
+                        g.DrawRectangle(pen, rect);
+                    }
                 }
             }
 
-            public static void DrawArrow(Graphics g, AnnotationShape shape, Rectangle? displayRect, Size sourceSize, GetShapeLineDelegate getShapeLine, DrawTaperedArrowDelegate drawTaperedArrow, Func<AnnotationShape, Pen> createShapePen)
+            public static void DrawArrow(Graphics g, AnnotationShape shape, Rectangle? displayRect, Size sourceSize, GetShapeLineDelegate getShapeLine, DrawFilledArrowDelegate drawFilledArrow, Func<AnnotationShape, Pen> createShapePen)
             {
                 getShapeLine(shape, displayRect, sourceSize, out var start, out var end);
-                if (shape.ArrowStyle == AnnotationArrowStyle.Tapered)
+                if (shape.ArrowStyle == AnnotationArrowStyle.Tapered || shape.ArrowStyle == AnnotationArrowStyle.Block)
                 {
-                    drawTaperedArrow(g, shape, start, end);
+                    drawFilledArrow(g, shape, start, end);
                     return;
                 }
 

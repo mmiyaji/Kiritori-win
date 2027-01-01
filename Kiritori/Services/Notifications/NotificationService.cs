@@ -3,6 +3,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using System.Windows.Forms;
 using CommunityToolkit.WinUI.Notifications; // ToastContentBuilder, ToastNotificationManagerCompat
 
@@ -27,30 +28,22 @@ namespace Kiritori.Services.Notifications
                     return;
                 }
 
-                // Toolkit をここで初めて触る
-                // var content = new ToastContentBuilder()
-                var content = new CommunityToolkit.WinUI.Notifications.ToastContentBuilder()
-                    .AddText(title)
-                    .AddText(message)
-                    .GetToastContent();
-
-                // ToastNotificationManagerCompat.CreateToastNotifier(AppAumid)
-                //     .Show(new Windows.UI.Notifications.ToastNotification(content.GetXml()));
-                ToastBootstrapper.Initialize();
-                CommunityToolkit.WinUI.Notifications.ToastNotificationManagerCompat
-                    .CreateToastNotifier()
-                    .Show(new Windows.UI.Notifications.ToastNotification(content.GetXml()));
-            }
-            catch (OperationCanceledException)
-            {
-                // ユーザーが導入を拒否 → 何も出さない（必要なら ShowBalloon に変えてOK）
-                return;
+                ShowToast(title, message);
             }
             catch (Exception ex)
             {
                 Log.Warn($"Toast failed, fallback to balloon: {ex.Message}", "Notifications");
                 ShowBalloon(title, message);
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ShowToast(string title, string message)
+        {
+            // Keep built-in dependency binding behind the caller's fallback try/catch.
+            var content = new ToastContentBuilder().AddText(title).AddText(message).GetToastContent();
+            ToastBootstrapper.Initialize();
+            ToastNotificationManagerCompat.CreateToastNotifier().Show(new Windows.UI.Notifications.ToastNotification(content.GetXml()));
         }
 
         private static void ShowBalloon(string title, string message)

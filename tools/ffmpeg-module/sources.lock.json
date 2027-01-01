@@ -1,0 +1,62 @@
+{
+  "moduleVersion": "9.1.0",
+  "upstreamBuild": "9.1",
+  "packageRevision": 1,
+  "target": "windows-x64",
+  "license": "GPL-3.0-or-later",
+  "ffmpeg": {
+    "release": "9.1",
+    "released": "2026-11-20",
+    "url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
+    "sha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
+    "signatureUrl": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz.asc",
+    "signatureSha256": "8c0bf6017492434e11766c6cc841b30e4a6b31e896eaf813de0acd05757fd50e",
+    "keyUrl": "https://ffmpeg.org/ffmpeg-devel.asc",
+    "signingFingerprint": "FCF986EA15E6E293A5644F10B4322F04D67658D8"
+  },
+  "x264": {
+    "repository": "https://code.videolan.org/videolan/x264.git",
+    "commit": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee",
+    "observedMaster": "2026-12-29",
+    "archive": "x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.tar.xz",
+    "sha256": "63a6c741823eae68ff84649c7795bda6a1c1cf7da93298e701b78562accb816b",
+    "signedCommit": false
+  },
+  "toolchain": {
+    "distribution": "Debian 13 trixie",
+    "gcc": "14.2.0-19+27+b1",
+    "mingwW64": "12.0.0-5",
+    "binutils": "2.44-3+12+b1",
+    "nasm": "2.16.03-1",
+    "archive": "https://deb.debian.org/debian",
+    "packagesLock": "toolchain-debs.sha256",
+    "sourceMetadata": "toolchain-source-metadata.txt"
+  },
+  "sourceDateEpoch": 1795133900,
+  "security": {
+    "network": false,
+    "protocols": [
+      "file",
+      "pipe"
+    ],
+    "externalLibraries": [
+      "libx264"
+    ],
+    "assemblyArchitecture": "x64",
+    "requiredEncoder": "libx264",
+    "productionDemuxers": [
+      "rawvideo"
+    ],
+    "productionDecoders": [
+      "rawvideo"
+    ],
+    "productionEncoders": [
+      "libx264",
+      "gif"
+    ],
+    "diagnosticVerifier": {
+      "notInstalledByKiritori": true,
+      "inputForTestsOnly": "synthetic self-generated recordings"
+    }
+  }
+}

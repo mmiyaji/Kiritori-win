@@ -42,6 +42,7 @@ namespace Kiritori
 
         private void ReleaseProcessedImageCache()
         {
+            ReleaseResizePreviewCache(restoreSource: true);
             if (_processedImageCache == null) return;
             if (pictureBox1 != null && ReferenceEquals(pictureBox1.Image, _processedImageCache))
                 pictureBox1.Image = null;
@@ -52,6 +53,7 @@ namespace Kiritori
 
         private void ReleaseOriginalStill()
         {
+            ReleaseResizePreviewCache(restoreSource: true);
             if (_originalStill == null) return;
             if (pictureBox1 != null && ReferenceEquals(pictureBox1.Image, _originalStill))
                 pictureBox1.Image = null;
@@ -60,7 +62,7 @@ namespace Kiritori
 
         private void SetWholeImageEffect(LiveFrameEffect effect, int mosaicBlockSize = 16)
         {
-            if (_originalImage == null ||
+            if (_isResizing || _isResizeInteractive || _originalImage == null ||
                 (_wholeImageEffect == effect && (effect != LiveFrameEffect.Mosaic || _wholeImageMosaicBlockSize == mosaicBlockSize))) return;
 
             if (_annotationDragging) CancelAnnotationDrag();

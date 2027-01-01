@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Drawing;
 using System.Reflection;
@@ -55,8 +55,8 @@ internal static class WindowDpiProbe
                 type.GetProperty("SourceRectPhysical").SetValue(form, new Rectangle(form.Left, form.Top, 600, 300), null);
                 var handle = form.Handle;
                 var dpi = GetDpiForWindow(handle);
-                type.GetProperty("CaptureRect").SetValue(form, new Rectangle(form.Left, form.Top, (int)(600 * 96.0 / dpi), (int)(300 * 96.0 / dpi)), null);
-                var size = (Size)type.GetMethod("GetDesiredClientLogical", flags).Invoke(form, null);
+                type.GetProperty("CaptureRect").SetValue(form, new Rectangle(form.Left, form.Top, 600, 300), null);
+                var size = (Size)type.GetMethod("GetDesiredClientPhysical", flags).Invoke(form, null);
                 type.GetMethod("ResizeToKeepClient", flags).Invoke(form, new object[] { size });
                 Console.WriteLine("{0}: nativeDpi={1}, managedDpi={2}, source=600x300, actualClient={3}", screen.DeviceName, dpi, form.DeviceDpi, form.ClientSize);
                 ((ToolStripMenuItem)Field(form, "_miTitlebar")).Checked = false;
@@ -64,6 +64,8 @@ internal static class WindowDpiProbe
                 Call(form, "HideCaptionBarTemporarily");
                 form.Show();
                 Application.DoEvents();
+                Require(form.ClientSize == new Size(600, 300), "100% live client size changed with DPI: " + form.ClientSize);
+                Require(form.PointToScreen(Point.Empty) == new Point(screen.Bounds.Left+50,screen.Bounds.Top+50), "100% live capture origin changed with DPI: " + form.PointToScreen(Point.Empty));
                 Call(form, "ResizeToKeepClient", new Size(800, 450));
                 var origin = form.PointToScreen(Point.Empty);
                 for (int i = 0; i < 2; i++)
@@ -98,7 +100,7 @@ internal static class WindowDpiProbe
             snap.Location = new Point(-20000, -20000);
             snap.Show();
             snap.SetBounds(0, 0, 0, 0);
-            Require(snap.Width >= 100 && snap.Height >= 50, "Snapshot became unusably small: " + snap.Size);
+            Require(snap.MinimumSize == new Size(1, 1) && snap.ClientSize.Width >= 1 && snap.ClientSize.Height >= 1, "Snapshot logical minimum must be one pixel and native size never zero: " + snap.ClientSize);
             Console.WriteLine("PASS: snapshot minimum size = " + snap.Size);
             using (var bitmap = new Bitmap(300, 200))
             {
@@ -110,7 +112,7 @@ internal static class WindowDpiProbe
                 Require(Math.Abs((float)Field(snap, "_scale") - 1f) < .001f, "Pending zoom overwrote 100% reset");
                 Console.WriteLine("PASS: 100% zoom survives pending timer messages");
                 foreach (var screen in Screen.AllScreens)
-                foreach (var size in new[] { new Size(300, 200), new Size(100, 50), new Size(800, 450) })
+                foreach (var size in new[] { new Size(300, 200), new Size(100, 50), new Size(7, 5), new Size(800, 450) })
                 {
                     var area = screen.WorkingArea;
                     snap.Location = new Point(area.Left + 40, area.Top + 40);
@@ -122,13 +124,13 @@ internal static class WindowDpiProbe
                     var palette = (Form)Field(snap, "_annotationPalette");
                     Require(palette.Visible && palette.Owner == snap && !palette.ShowInTaskbar, "Palette is not a visible owned auxiliary window");
                     Require(snap.ClientSize == originalClient, "Palette resized the captured image");
-                    Require(palette.ClientSize.Height <= 50 * GetDpiForWindow(palette.Handle) / 96, "Palette is no longer a compact single row: " + palette.ClientSize);
+                    Require(palette.FormBorderStyle == FormBorderStyle.None && palette.ClientSize.Height <= 96 * GetDpiForWindow(palette.Handle) / 96, "Palette is no longer a compact borderless two-row toolbar: " + palette.ClientSize);
                     Require(area.Contains(palette.Bounds), "Palette leaves monitor work area at " + size + ": " + palette.Bounds);
                     Require(!snap.Bounds.IntersectsWith(palette.Bounds), "Palette covers the capture at " + size);
                     var nativePaletteDpi = GetDpiForWindow(palette.Handle);
                     Require(nativePaletteDpi == GetDpiForWindow(snap.Handle), "Palette is on a different DPI monitor than owner");
                     var toolButtons = (RadioButton[])Field(snap, "_annotationToolButtons");
-                    Require(Math.Abs(toolButtons[0].Width - 30 * nativePaletteDpi / 96.0) <= 1, "Palette icons did not scale to native DPI");
+                    Require(Math.Abs(toolButtons[0].Width - 34 * nativePaletteDpi / 96.0) <= 1, "Palette icons did not scale to native DPI");
                     var widthInput = (NumericUpDown)Field(snap, "_annotationWidthInput");
                     Require(Math.Abs(widthInput.Font.Size - 12 * nativePaletteDpi / 96.0) <= 1, "Palette numeric text did not scale to native DPI");
                     foreach (var choices in new[] { toolButtons, (RadioButton[])Field(snap, "_annotationColorButtons") })
@@ -138,7 +140,7 @@ internal static class WindowDpiProbe
                         Require(palette.ClientRectangle.Contains(bounds) && choice.Parent.ClientRectangle.Contains(choice.Bounds), "Palette choice clipped at native DPI: " + choice.Name);
                         Require(!string.IsNullOrEmpty(choice.AccessibleName), "Icon has no accessible name: " + choice.Name);
                     }
-                    foreach (var name in new[] { "_annotationClearButton", "_annotationUndoButton", "_annotationDoneButton" })
+                    foreach (var name in new[] { "_annotationClearButton", "_annotationUndoButton", "_annotationDoneButton", "_annotationToolPickerButton" })
                     {
                         var button = (Button)Field(snap, name);
                         var buttonRect = palette.RectangleToClient(button.RectangleToScreen(button.ClientRectangle));
@@ -196,6 +198,16 @@ internal static class WindowDpiProbe
                 colors[1].PerformClick();
                 Require(((Color)Field(shape, "StrokeColor")).ToArgb() == Color.FromArgb(88, 166, 255).ToArgb(), "Color did not update selected annotation");
                 Require(((Color)Field(shape, "FillColor")) == Color.Transparent, "Outline color change introduced fill");
+                var picker = (Button)Field(snap, "_annotationToolPickerButton");
+                picker.PerformClick();
+                var pickerMenu = (ContextMenuStrip)Field(snap, "_annotationToolPickerMenu");
+                Require(pickerMenu.Visible, "Secondary tool picker did not open");
+                var step = (ToolStripMenuItem)pickerMenu.Items["Annotation.Step"];
+                Require(step != null && step.Available, "Step missing from tool picker");
+                step.PerformClick(); pickerMenu.Hide();
+                Require(Field(snap, "_annotationTool").ToString() == "Step" &&
+                    picker.AccessibleName.IndexOf(step.Text, StringComparison.Ordinal) >= 0,
+                    "Picker selection did not update current tool/accessibility");
                 var buttons = (RadioButton[])Field(snap, "_annotationToolButtons");
                 buttons[2].Checked = true;
                 Call(snap, "ShowAnnotationStyleMenu");
@@ -208,6 +220,10 @@ internal static class WindowDpiProbe
                 ((Button)Field(snap, "_annotationUndoButton")).PerformClick();
                 Require(((IList)Field(snap, "_annotations")).Count == 1, "Remove last did not remove exactly one annotation");
                 ((Button)Field(snap, "_annotationClearButton")).PerformClick();
+                var overflow = (ContextMenuStrip)Field(snap, "_annotationOverflowMenu");
+                Require(overflow.Visible, "More actions did not open");
+                ((ToolStripMenuItem)Field(snap, "_annotationClearOverflowItem")).PerformClick();
+                overflow.Hide();
                 Require(((IList)Field(snap, "_annotations")).Count == 0, "Clear did not remove annotations");
                 var undoButton = (Button)Field(snap, "_annotationUndoButton");
                 Require(undoButton.Enabled, "Clear did not remain undoable");

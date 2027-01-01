@@ -128,3 +128,7 @@ memory-dumps/
 /WEBSITE_PUBLISHING.md
 /design-qa.md
 /artifacts/
+
+# Python build helper bytecode
+__pycache__/
+*.py[cod]

@@ -1,136 +1,127 @@
-﻿using Kiritori.Helpers;
-using Kiritori.Services.Logging;
+﻿using Kiritori.Services.Logging;
 using System;
-using System.IO;
-using System.Linq;
-using System.Reflection;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+using System.Resources;
 
 namespace Kiritori.Helpers
 {
+    // EN and JA are part of the application, not optional extensions. Read
+    // the JA resource set from this exact EXE's embedded satellite: never
+    // consult an old cache, sidecar DLL, or extension installation.
     internal static class SatelliteBootstrapper
     {
-        private static bool _initialized;
-        private static readonly object _gate = new object();
+        private const string JapaneseSatellite = "Kiritori.i18n.ja.Kiritori.resources.dll";
+        private const string JapaneseStrings = "Kiritori.Properties.Strings.ja.resources";
+        private static readonly Lazy<Dictionary<string, string>> Japanese =
+            new Lazy<Dictionary<string, string>>(LoadJapanese);
 
-        // 例: %LocalAppData%\Kiritori\i18n\ja\Kiritori.resources.dll
-        private static readonly string BaseDir =
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "Kiritori", "i18n");
-
-        /// <summary>アプリ起動の最初期に一度だけ呼ぶ</summary>
         internal static void Init()
         {
-            if (_initialized) return;
-            lock (_gate)
-            {
-                if (_initialized) return;
-                EnsureSatellitesExtracted();
-                AppDomain.CurrentDomain.AssemblyResolve += OnResolveSatellite;
-                _initialized = true;
-            }
+            // Validate before exposing the built-in JA option. Resource
+            // failures must not prevent startup with English.
+            Properties.Resources.Culture = CultureInfo.InvariantCulture;
+            var ignored = Japanese.Value;
         }
 
-        /// <summary>
-        /// EXE に埋め込まれた "{AsmName}.i18n.{culture}.{AsmName}.resources.dll" を
-        /// %LocalAppData%\Kiritori\i18n\{culture}\ に展開する
-        /// </summary>
-        private static void EnsureSatellitesExtracted()
+        internal static bool JapaneseAvailable => Japanese.Value != null;
+
+        internal static CultureInfo EffectiveCulture(string culture)
         {
-            var asm = Assembly.GetExecutingAssembly();
-            var asmName = asm.GetName().Name;
-            var prefix = asmName + ".i18n.";
-
-            // 抽出対象カルチャ = 現在のUIカルチャ + 親チェーン (ja-JP -> ja)
-            var wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (var c = CultureInfo.CurrentUICulture; c != CultureInfo.InvariantCulture && c != null; c = c.Parent)
-                if (!string.IsNullOrEmpty(c.Name)) wanted.Add(c.Name);
-
-            var resourceNames = asm.GetManifestResourceNames()
-                                .Where(n => n.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                                            && n.EndsWith(".resources.dll", StringComparison.OrdinalIgnoreCase))
-                                .ToArray();
-
-            foreach (var resName in resourceNames)
-            {
-                var parts = resName.Split('.');
-                var idx = Array.IndexOf(parts, "i18n");
-                if (idx < 0 || idx + 1 >= parts.Length) {
-                    Log.Debug($"Skip extract (invalid name): {resName}", "Satellite");
-                    continue;
-                }
-
-                var culture = parts[idx + 1];
-                if (!wanted.Contains(culture))
-                {
-                    Log.Debug($"Skip extract (not wanted): {culture} {resName}", "Satellite");
-                    continue;
-                }
-
-                var outDir = Path.Combine(BaseDir, culture);
-                var outPath = Path.Combine(outDir, asmName + ".resources.dll");
-
-                Directory.CreateDirectory(outDir);
-
-                using (var s = asm.GetManifestResourceStream(resName))
-                {
-                    if (s == null || s.Length == 0) continue;
-
-                    // サイズ一致ならスキップ（高速）
-                    var fi = new FileInfo(outPath);
-                    if (fi.Exists && fi.Length == s.Length)
-                    {
-                        Log.Debug($"Skip extract (size match): {culture} {outPath}", "Satellite");
-                        continue;
-                    }
-
-                    var tmpPath = outPath + ".tmp_" + System.Diagnostics.Process.GetCurrentProcess().Id;
-                    using (var f = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.Read))
-                        s.CopyTo(f);
-
-                    try
-                    {
-                        // 置換は原子的に（存在すれば Replace、なければ Move）
-                        if (File.Exists(outPath)) File.Replace(tmpPath, outPath, null);
-                        else File.Move(tmpPath, outPath);
-                    }
-                    catch
-                    {
-                        // 置換に失敗した場合のフォールバック
-                        try { File.Copy(tmpPath, outPath, true); } catch { /* best-effort */ }
-                        try { File.Delete(tmpPath); } catch { }
-                    }
-                }
-            }
-        }
-
-        /// <summary>
-        /// .NET が衛星アセンブリ（*.resources）を解決できなかったときのフォールバック
-        /// </summary>
-        private static Assembly OnResolveSatellite(object sender, ResolveEventArgs e)
-        {
-            var req = new AssemblyName(e.Name);
-
-            // *.resources 以外は対象外
-            if (!req.Name.EndsWith(".resources", StringComparison.OrdinalIgnoreCase))
-                return null;
-
-            // 中立カルチャは対象外
-            if (string.IsNullOrEmpty(req.CultureName) || req.CultureName == "neutral")
-                return null;
-
-            // "Kiritori.resources" → "Kiritori"
-            var asmName = req.Name.Substring(0, req.Name.Length - ".resources".Length);
-            var path = Path.Combine(BaseDir, req.CultureName, asmName + ".resources.dll");
-
             try
             {
-                return File.Exists(path) ? Assembly.LoadFrom(path) : null;
+                if (!string.IsNullOrWhiteSpace(culture) &&
+                    CultureInfo.GetCultureInfo(culture).TwoLetterISOLanguageName == "ja" &&
+                    JapaneseAvailable)
+                    return CultureInfo.GetCultureInfo("ja");
             }
-            catch
+            catch (CultureNotFoundException) { }
+            return CultureInfo.GetCultureInfo("en");
+        }
+
+        internal static string GetString(string key, CultureInfo culture)
+        {
+            if (culture.TwoLetterISOLanguageName == "ja")
             {
+                var strings = Japanese.Value;
+                if (strings != null && strings.TryGetValue(key, out var localized))
+                    return localized;
+            }
+            // Invariant is intentional: do not let ResourceManager probe
+            // external satellites (including on a Japanese Windows install).
+            return Properties.Strings.ResourceManager.GetString(key, CultureInfo.InvariantCulture);
+        }
+
+        private static Dictionary<string, string> LoadJapanese()
+        {
+            try
+            {
+                var main = typeof(SatelliteBootstrapper).Assembly;
+                using (var embedded = main.GetManifestResourceStream(JapaneseSatellite))
+                {
+                    if (embedded == null) throw new InvalidDataException("Embedded Japanese satellite is missing.");
+                    return ReadJapanese(embedded, main.GetName().Version);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Embedded Japanese resources are unavailable; using English. " + ex.Message, "Localization");
                 return null;
+            }
+        }
+
+        internal static Dictionary<string, string> ReadJapanese(Stream satellite, Version expectedVersion)
+        {
+            // Parse trusted, embedded PE resource data without loading the
+            // satellite as executable code or allowing CLR identity binding
+            // to substitute a file with the same name/version.
+            using (var pe = new PEReader(satellite, PEStreamOptions.LeaveOpen))
+            {
+                if (!pe.HasMetadata) throw new InvalidDataException("Japanese satellite has no metadata.");
+                var metadata = pe.GetMetadataReader();
+                if (!metadata.IsAssembly || metadata.MethodDefinitions.Count != 0)
+                    throw new InvalidDataException("Japanese satellite is not a resource-only assembly.");
+                var identity = metadata.GetAssemblyDefinition();
+                if (metadata.GetString(identity.Name) != "Kiritori.resources" ||
+                    identity.Version != expectedVersion || metadata.GetString(identity.Culture) != "ja")
+                    throw new InvalidDataException("Japanese satellite identity does not match the application.");
+
+                var directory = pe.PEHeaders.CorHeader.ResourcesDirectory;
+                if (directory.Size <= 0) throw new InvalidDataException("Japanese resource data is missing.");
+                var section = pe.GetSectionData(directory.RelativeVirtualAddress);
+                foreach (var handle in metadata.ManifestResources)
+                {
+                    var resource = metadata.GetManifestResource(handle);
+                    if (metadata.GetString(resource.Name) != JapaneseStrings) continue;
+                    if (!resource.Implementation.IsNil)
+                        throw new InvalidDataException("Japanese resources must be embedded.");
+                    var offset = checked((int)resource.Offset);
+                    if (offset < 0 || offset > directory.Size - sizeof(int))
+                        throw new InvalidDataException("Japanese resource offset is invalid.");
+                    var bytes = section.GetReader(offset, directory.Size - offset);
+                    var length = bytes.ReadInt32();
+                    if (length <= 0 || length > bytes.RemainingBytes)
+                        throw new InvalidDataException("Japanese resource length is invalid.");
+                    using (var data = new MemoryStream(bytes.ReadBytes(length), false))
+                    using (var reader = new ResourceReader(data))
+                    {
+                        var strings = new Dictionary<string, string>(StringComparer.Ordinal);
+                        foreach (System.Collections.DictionaryEntry entry in reader)
+                        {
+                            if (!(entry.Key is string key) || !(entry.Value is string value))
+                                throw new InvalidDataException("Japanese UI resources must contain strings only.");
+                            strings.Add(key, value);
+                        }
+                        if (strings.Count == 0)
+                            throw new InvalidDataException("Japanese UI resources are empty.");
+                        return strings;
+                    }
+                }
+                throw new InvalidDataException("Japanese UI string resource is missing.");
             }
         }
     }

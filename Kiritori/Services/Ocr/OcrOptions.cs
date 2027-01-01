@@ -10,7 +10,7 @@ namespace Kiritori.Services.Ocr
 
     public sealed class OcrOptions
     {
-        public string LanguageTag { get; set; } = "ja";
+        public string LanguageTag { get; set; } = "auto";
         public bool CopyToClipboard { get; set; } = true;
 
         // null = 画像全体、指定あり = 部分OCR（バッチ）

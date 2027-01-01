@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Drawing;
+using System.Collections.Generic;
 
 namespace Kiritori
 {
@@ -23,6 +24,11 @@ namespace Kiritori
             public Size TextNaturalSize;
             public int StepNumber;
             public int MosaicBlockSize;
+            // Mutable only while creating the preview; frozen array at commit.
+            // Clones share immutable source points, and moves change only the offset.
+            public IReadOnlyList<Point> StrokePoints;
+            public int StrokeSimplifiedPrefix; // Preview-only immutable prefix after one simplification pass.
+            public Point StrokeOffset;
 
             public AnnotationShape Clone()
             {
@@ -37,7 +43,7 @@ namespace Kiritori
 
         private delegate void GetShapeLineDelegate(AnnotationShape shape, Rectangle? displayRect, Size sourceSize, out Point start, out Point end);
         private delegate void DrawArrowHandleDelegate(Graphics g, Brush fill, Pen border, Point point);
-        private delegate void DrawTaperedArrowDelegate(Graphics g, AnnotationShape shape, Point start, Point end);
+        private delegate void DrawFilledArrowDelegate(Graphics g, AnnotationShape shape, Point start, Point end);
         private delegate void DrawShapeDelegate(Graphics g, AnnotationShape shape, Rectangle? displayRect, Size sourceSize);
     }
 }

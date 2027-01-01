@@ -1,0 +1,93 @@
+{
+  "version": "1.0.0-preview.1",
+  "protocol": 1,
+  "archiveSha256": "6c2e79255dff5eba0078e5041456f0a549aee994f115322818ef66aa65f6fef9",
+  "archiveSize": 40074253,
+  "files": [
+    {
+      "name": "Kiritori.Ocr.Worker.exe",
+      "size": 3520512,
+      "sha256": "fb1b130b978463351d87ac4710e81ec9513ccf8e2599e56f378503a1f645b4a4"
+    },
+    {
+      "name": "libSkiaSharp.dll",
+      "size": 11391008,
+      "sha256": "de22ab3e7b83644614efb55da18ef0965c3976ba4df99017f1025fbdb1893ff1"
+    },
+    {
+      "name": "licenses/Apache-2.0.txt",
+      "size": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "name": "licenses/Clipper2-LICENSE.txt",
+      "size": 1359,
+      "sha256": "36266a8fd073568394cb81cdb2b124f7fdae2c64c1a7ed09db34b4d22efa2951"
+    },
+    {
+      "name": "licenses/DotNet-LICENSE.TXT",
+      "size": 1139,
+      "sha256": "d7a68596ab69b06f51ca278a6545148e4269a9381c26d597c13df5d88e08cf5b"
+    },
+    {
+      "name": "licenses/DotNet-THIRD-PARTY-NOTICES.TXT",
+      "size": 83209,
+      "sha256": "30223b42688d7bd349b4dcf0008ee14b4f2364a6a7fc504ee2e4276f873c7e20"
+    },
+    {
+      "name": "licenses/NOTICE.txt",
+      "size": 629,
+      "sha256": "0a53cbdcc44ced0dea616d0ea05d7084096d9ad5ef546d7d3622448aeefbc600"
+    },
+    {
+      "name": "licenses/ONNX-LICENSE.txt",
+      "size": 1094,
+      "sha256": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674"
+    },
+    {
+      "name": "licenses/ONNX-ThirdPartyNotices.txt",
+      "size": 343249,
+      "sha256": "4c5b864d8974c94b37461f38163facef79a1bb5dea461667ee9e5be6a8e73f83"
+    },
+    {
+      "name": "licenses/RapidOcrNet-NOTICE.md",
+      "size": 15832,
+      "sha256": "4868c5a1b530666799a3324829f622910ff8f9b7460e3fa7a404859897c5fa8a"
+    },
+    {
+      "name": "licenses/SkiaSharp-LICENSE.txt",
+      "size": 1129,
+      "sha256": "89101e35a8c66fd4d6dffc1763259161d35cb564c169714ec227a768c89f2938"
+    },
+    {
+      "name": "models/v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
+      "size": 1018508,
+      "sha256": "54379ae5174d026780215fc748a7f31910dee36818e63d49e17dc598ecc82df7"
+    },
+    {
+      "name": "models/v6/PP-OCRv6_det_small.onnx",
+      "size": 9929594,
+      "sha256": "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f"
+    },
+    {
+      "name": "models/v6/PP-OCRv6_rec_small.onnx",
+      "size": 21234383,
+      "sha256": "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"
+    },
+    {
+      "name": "models/v6/ppocrv6_small_dict.txt",
+      "size": 74947,
+      "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d"
+    },
+    {
+      "name": "onnxruntime.dll",
+      "size": 16149344,
+      "sha256": "69d8e6d3879a3b4001cdc74c8ed9ccc7e7f799a5b847059738323404519ec471"
+    },
+    {
+      "name": "onnxruntime_providers_shared.dll",
+      "size": 21856,
+      "sha256": "87f6878cdc1f80b3a9afa5b0c84663315030b4957f5bbb6b66470557cb2f48d8"
+    }
+  ]
+}

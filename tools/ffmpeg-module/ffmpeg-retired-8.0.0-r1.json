@@ -1,0 +1,40 @@
+{
+  "id": "ffmpeg",
+  "displayName": "FFmpeg",
+  "version": "8.0.0",
+  "kind": "tool",
+  "download": {
+    "url": "https://github.com/mmiyaji/Kiritori-win/releases/download/v1.4.0/ffmpeg-8.0.3.zip",
+    "sha256": "F1A5A4005687A18FAB9ACF830725EE9EA02EACBFFDEB7EDC7DEA3794AE762026",
+    "size": 62681277
+  },
+  "install": {
+    "targetDir": "bin/ffmpeg",
+    "files": [
+      "ffmpeg.exe",
+      "LICENSE.txt"
+    ],
+    "fileSha256": {
+      "ffmpeg.exe": "4222FB40A41DAD1371884331AEB63EA0E2E297B79F1477184C7E01EAD17A171A",
+      "LICENSE.txt": "8CEB4B9EE5ADEDDE47B31E975C1D90C73AD27B6B165A1DCD80C7C545EB65B903"
+    },
+    "fileSizes": {
+      "ffmpeg.exe": 171600384,
+      "LICENSE.txt": 35147
+    }
+  },
+  "description": "FFmpeg is a free software project that produces libraries and programs for handling multimedia data.",
+  "requires": {
+    "osMin": "10.0.17763",
+    "appMin": "1.8.0",
+    "architecture": "x64",
+    "encoders": [
+      "libx264"
+    ]
+  },
+  "upstreamBuild": "n8.0-3-g08a81b090b-20250906",
+  "packageRevision": 1,
+  "legacyVersion": "8.0.3",
+  "license": "GPL-3.0-or-later",
+  "retired": true
+}

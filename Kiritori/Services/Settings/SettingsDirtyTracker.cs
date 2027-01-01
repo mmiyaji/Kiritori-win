@@ -13,31 +13,16 @@ namespace Kiritori.Services.Settings
 {
     internal static class SettingsDirtyTracker
     {
-        public static string ComputeSettingsHash()
+        public static string ComputeSettingsHash() => ComputeSettingsHash(BuildSettingsSnapshotMap());
+
+        public static string ComputeSettingsHash(IDictionary<string, string> snapshot)
         {
-            var s = Properties.Settings.Default;
             var sb = new StringBuilder(256);
-            foreach (SettingsProperty p in s.Properties.Cast<SettingsProperty>().OrderBy(p => p.Name, StringComparer.Ordinal))
-            {
-                object v = s[p.Name];
-                string str;
-                try
-                {
-                    var tc = TypeDescriptor.GetConverter(p.PropertyType);
-                    str = (tc != null && tc.CanConvertTo(typeof(string)))
-                        ? (tc.ConvertToInvariantString(v) ?? "")
-                        : (v != null ? v.ToString() : "");
-                }
-                catch
-                {
-                    str = (v != null ? v.ToString() : "");
-                }
-                sb.Append(p.Name).Append('=').Append(str).Append('\n');
-            }
+            foreach (var item in snapshot.OrderBy(p => p.Key, StringComparer.Ordinal))
+                sb.Append(item.Key).Append('=').Append(item.Value ?? "").Append('\n');
             using (var sha = SHA256.Create())
             {
-                var bytes = Encoding.UTF8.GetBytes(sb.ToString());
-                var hash = sha.ComputeHash(bytes);
+                var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
                 return BitConverter.ToString(hash).Replace("-", "");
             }
         }
@@ -49,6 +34,8 @@ namespace Kiritori.Services.Settings
 
             foreach (SettingsProperty p in s.Properties)
             {
+                // The language selector persists UICulture immediately, separately from preference drafts.
+                if (p.Name == nameof(Properties.Settings.Default.UICulture) || p.Name == nameof(Properties.Settings.Default.UiTheme)) continue;
                 object v = s[p.Name];
                 string str;
                 try

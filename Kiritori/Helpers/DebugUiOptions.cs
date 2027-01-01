@@ -100,7 +100,6 @@ namespace Kiritori.Helpers
                 Dock = DockStyle.Fill,
                 TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = Color.White,
-                Font = new Font(SystemFonts.CaptionFont, FontStyle.Bold),
                 Padding = new Padding(10, 0, 10, 0),
                 Text = theme.BannerText
             };
@@ -111,13 +110,14 @@ namespace Kiritori.Helpers
                 Width = 220,
                 TextAlign = ContentAlignment.MiddleRight,
                 ForeColor = Color.White,
-                Font = SystemFonts.CaptionFont,
                 Padding = new Padding(0, 0, 10, 0),
                 Text = string.Format("PID {0} • {1:yyyy-MM-dd HH:mm}",
                                     System.Diagnostics.Process.GetCurrentProcess().Id,
                                     DateTime.Now)
             };
 
+            UiFont.Bind(lbl, 9f, FontStyle.Bold);
+            UiFont.Bind(right, 9f);
             panel.Controls.Add(lbl);
             panel.Controls.Add(right);
             f.SuspendLayout();
@@ -137,14 +137,14 @@ namespace Kiritori.Helpers
                 sf.LineAlignment = StringAlignment.Center;
 
                 var size = Math.Max(36, bounds.Width / 12f);
-                using (var font = new Font("Segoe UI", size, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var font = UiFont.Create(size, FontStyle.Bold, GraphicsUnit.Pixel))
                 using (var path = new GraphicsPath())
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.TranslateTransform(bounds.Width / 2f, bounds.Height / 2f);
                     g.RotateTransform(-30f);
 
-                    path.AddString("DEBUG", font.FontFamily, (int)FontStyle.Bold, font.Size,
+                    path.AddString("DEBUG", font.FontFamily, (int)font.Style, font.Size,
                                    new PointF(-bounds.Width, -font.Size), sf);
 
                     using (var brush = new SolidBrush(theme.WatermarkColor))
@@ -172,7 +172,7 @@ namespace Kiritori.Helpers
                     g.FillEllipse(bg, r);
                     g.DrawEllipse(pen, r);
 
-                    using (var fnt = new Font("Segoe UI", 8, FontStyle.Bold))
+                    using (var fnt = UiFont.Create(8f, FontStyle.Bold))
                     using (var white = new SolidBrush(Color.White))
                     {
                         var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };

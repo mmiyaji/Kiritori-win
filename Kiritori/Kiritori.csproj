@@ -11,29 +11,10 @@
     <AssemblyName>Kiritori</AssemblyName>
     <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
     <FileAlignment>512</FileAlignment>
-    <IsWebBootstrapper>true</IsWebBootstrapper>
     <TargetFrameworkProfile>
     </TargetFrameworkProfile>
     <NuGetPackageImportStamp>
     </NuGetPackageImportStamp>
-    <PublishUrl>C:\Users\mail\Documents\publish\</PublishUrl>
-    <Install>true</Install>
-    <InstallFrom>Web</InstallFrom>
-    <UpdateEnabled>true</UpdateEnabled>
-    <UpdateMode>Foreground</UpdateMode>
-    <UpdateInterval>7</UpdateInterval>
-    <UpdateIntervalUnits>Days</UpdateIntervalUnits>
-    <UpdatePeriodically>false</UpdatePeriodically>
-    <UpdateRequired>false</UpdateRequired>
-    <MapFileExtensions>true</MapFileExtensions>
-    <InstallUrl>http://kiriotri.ruhenheim.org/</InstallUrl>
-    <CreateWebPageOnPublish>true</CreateWebPageOnPublish>
-    <WebPage>publish.htm</WebPage>
-    <ApplicationRevision>0</ApplicationRevision>
-    <ApplicationVersion>1.8.0.0</ApplicationVersion>
-    <UseApplicationTrust>false</UseApplicationTrust>
-    <PublishWizardCompleted>true</PublishWizardCompleted>
-    <BootstrapperEnabled>true</BootstrapperEnabled>
   </PropertyGroup>
   <PropertyGroup>
     <RuntimeIdentifiers>win;win-x64;win-x86</RuntimeIdentifiers>
@@ -64,13 +45,7 @@
   </PropertyGroup>
   <PropertyGroup />
   <PropertyGroup>
-    <ManifestCertificateThumbprint>410FC2050DEA4FCA2E0A2B5931CE58FA97935C9E</ManifestCertificateThumbprint>
-  </PropertyGroup>
-  <PropertyGroup>
-    <ManifestKeyFile>Kiritori_4_TemporaryKey.pfx</ManifestKeyFile>
-  </PropertyGroup>
-  <PropertyGroup>
-    <GenerateManifests>true</GenerateManifests>
+    <GenerateManifests>false</GenerateManifests>
   </PropertyGroup>
   <PropertyGroup>
     <TargetZone>LocalIntranet</TargetZone>
@@ -79,7 +54,7 @@
     <ApplicationManifest>Properties\app.manifest</ApplicationManifest>
   </PropertyGroup>
   <PropertyGroup>
-    <SignManifests>true</SignManifests>
+    <SignManifests>false</SignManifests>
   </PropertyGroup>
   <PropertyGroup>
     <StartupObject>
@@ -95,24 +70,13 @@
   <PropertyGroup>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
-  <!-- >>> added: capture user-specified Version before defaults -->
+  <!-- The release script supplies exact informational and normalized numeric versions.
+       Unversioned developer builds retain the last explicit stable fallback. -->
   <PropertyGroup>
-    <_UserSpecifiedVersion>$(Version)</_UserSpecifiedVersion>
-  </PropertyGroup>
-  <!-- >>> added: Version defaults & build-year (overridable from msbuild /p:...) -->
-  <PropertyGroup>
-    <!-- /p:Version を受け取らなければ現在のリリースを既定に -->
-    <Version Condition="'$(Version)'==''">1.8.0</Version>
-    <AssemblyVersion Condition="'$(AssemblyVersion)'==''">$(Version).0</AssemblyVersion>
-    <FileVersion Condition="'$(FileVersion)'==''">$(Version).0</FileVersion>
+    <Version Condition="'$(Version)'==''">27.105.1</Version>
+    <AssemblyVersion Condition="'$(AssemblyVersion)'==''">$([System.Version]::Parse('$(Version).0').ToString())</AssemblyVersion>
+    <FileVersion Condition="'$(FileVersion)'==''">$(AssemblyVersion)</FileVersion>
     <InformationalVersion Condition="'$(InformationalVersion)'==''">$(Version)</InformationalVersion>
-    <!-- ビルド年を Copyright に利用 -->
-    <BuildYear>$([System.DateTime]::Now.ToString("yyyy"))</BuildYear>
-  </PropertyGroup>
-  <PropertyGroup>
-    <_HasVersionArg>$([System.String]::Copy('$(MSBuildCommandLineArguments)').ToLower().Contains('/p:version='))</_HasVersionArg>
-    <!-- 手動で強制したいとき用のフラグ（既定 false） -->
-    <EmbedVersionInfo Condition="'$(EmbedVersionInfo)'==''">false</EmbedVersionInfo>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <PlatformTarget>x64</PlatformTarget>
@@ -128,13 +92,6 @@
     <DebugType>full</DebugType>
     <Prefer32Bit>false</Prefer32Bit>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(EmbedVersionInfo)'=='true' OR '$(_HasVersionArg)'=='True'">
-    <DefineConstants>$(DefineConstants);EMBED_VERSION_INFO</DefineConstants>
-  </PropertyGroup>
-  <PropertyGroup Condition="Exists('Properties\VersionInfo.g.cs')">
-    <DefineConstants>$(DefineConstants);EMBED_VERSION_INFO</DefineConstants>
-  </PropertyGroup>
-  <!-- <<< added -->
   <ItemGroup>
     <Reference Include="System" />
     <Reference Include="System.Configuration" />
@@ -143,6 +100,7 @@
     <Reference Include="System.IO.Compression.FileSystem" />
     <Reference Include="Microsoft.VisualBasic" />
     <Reference Include="System.Runtime.Serialization" />
+    <Reference Include="System.Net.Http" />
     <Reference Include="System.Xml.Linq" />
     <Reference Include="System.Data.DataSetExtensions" />
     <Reference Include="System.Data" />
@@ -153,11 +111,32 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Helpers\DebugUiOptions.cs" />
+    <Compile Include="Services\Updates\ManagedUpdateGate.cs" />
+    <Compile Include="Services\Updates\PortableInstaller.cs" />
+    <Compile Include="Services\Updates\PortableRelease.cs" />
+    <Compile Include="Services\Updates\PortableReleaseVersion.cs" />
+    <Compile Include="Services\Updates\PortableUpdatePreferences.cs" />
+    <Compile Include="Services\Updates\StoreAppUpdate.cs" />
+    <Compile Include="Views\PrefForm\PrefForm.Updates.cs">
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="Views\LiveCapture\LiveFrameEffects.cs" />
+    <Compile Include="Views\LiveCapture\LiveFrameRate.cs" />
+    <Compile Include="Views\LiveCapture\LiveFrameEquality.cs" />
+    <Compile Include="Views\LiveCapture\CaptureSourceIdentity.cs" />
+    <Compile Include="Views\LiveCapture\CaptureExclusionPolicy.cs" />
+    <Compile Include="Views\LiveCapture\LivePreviewWindow.FrameRate.cs" />
+    <Compile Include="Views\LiveCapture\LivePreviewWindow.GpuPreview.cs" />
     <Compile Include="Helpers\DpiUtil.cs" />
+    <Compile Include="Helpers\UiIcon.cs" />
+    <Compile Include="Helpers\UiFont.cs" />
+    <Compile Include="Views\Capture\DisplayCaptureSnapshot.cs" />
     <Compile Include="Helpers\Enums.cs" />
     <Compile Include="Helpers\FastBitmapHash.cs" />
+    <Compile Include="Helpers\GlobalHotkeyTransaction.cs" />
     <Compile Include="Helpers\HotkeyUtil.cs" />
+    <Compile Include="Helpers\WindowShortcutMap.cs" />
+    <Compile Include="Helpers\WindowShortcutMap.Settings.cs" />
     <Compile Include="Helpers\LocalizedDescriptionAttribute.cs" />
     <Compile Include="Helpers\Localizer.cs" />
     <Compile Include="Helpers\ImageFileSupport.cs" />
@@ -205,15 +184,30 @@
     <Compile Include="Views\PrefForm\PrefForm.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="Views\PrefForm\PrefForm.Fields.cs" />
+    <Compile Include="Views\PrefForm\PrefForm.Sidebar.cs" />
+    <Compile Include="Views\PrefForm\PrefForm.Theme.cs" />
+    <Compile Include="Views\PrefForm\PrefForm.TabActivation.cs" />
     <Compile Include="Views\PrefForm\PrefForm.Designer.cs">
       <DependentUpon>PrefForm.cs</DependentUpon>
     </Compile>
     <Compile Include="Views\PrefForm\PrefForm.PostCapture.cs">
       <DependentUpon>PrefForm.cs</DependentUpon>
     </Compile>
+    <Compile Include="Views\PrefForm\PrefForm.OcrModule.cs" />
     <Compile Include="Views\PrefForm\PrefForm.Extensions.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="Views\PrefForm\PrefForm.History.Detail.cs">
+      <DependentUpon>PrefForm.cs</DependentUpon>
+    </Compile>
+    <Compile Include="Services\History\HistoryPreviewLoader.cs" />
+    <Compile Include="Services\History\HistoryWorkQueue.cs" />
+    <Compile Include="Services\History\HistoryIndexCodec.cs" />
+    <Compile Include="Helpers\AdvancedSettingsFilter.cs" />
+    <Compile Include="Helpers\HistorySearchIndex.cs" />
+    <Compile Include="Helpers\AtomicImageOutput.cs" />
+    <Compile Include="Services\Settings\UserConfigRecovery.cs" />
     <Compile Include="Views\PrefForm\PrefForm.History.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -232,11 +226,15 @@
     <Compile Include="Views\Controls\HotkeyPicker.cs">
       <SubType>Component</SubType>
     </Compile>
+    <Compile Include="Views\Controls\HotkeyCaptureSession.cs" />
+    <Compile Include="Views\Controls\HotkeyCaptureDialog.cs"><SubType>Form</SubType></Compile>
     <Compile Include="Views\Controls\Separator.cs">
       <SubType>Component</SubType>
     </Compile>
     <Compile Include="Views\LiveCapture\GdiCaptureBackend.cs" />
     <Compile Include="Views\LiveCapture\WindowsGraphicsCaptureBackend.cs" />
+    <Compile Include="Views\LiveCapture\WindowsGraphicsCaptureBackend.DirectPreview.cs" />
+    <Compile Include="Views\LiveCapture\GpuPreviewPresenter.cs" />
     <Compile Include="Views\LiveCapture\GlassPanel.cs">
       <SubType>Component</SubType>
     </Compile>
@@ -249,6 +247,19 @@
     <Compile Include="Services\Ocr\IOcrProvider.cs" />
     <Compile Include="Services\Ocr\OcrOptions.cs" />
     <Compile Include="Services\Ocr\OcrResult.cs" />
+    <Compile Include="Services\Ocr\OcrSelectionDocument.cs" />
+    <Compile Include="Services\Ocr\OcrTextFormatter.cs" />
+    <Compile Include="Services\Ocr\EnhancedOcrProvider.cs" />
+    <Compile Include="Services\Ocr\PinnedOcrPackage.cs" />
+    <Compile Include="Services\Ocr\OcrModuleVersion.cs" />
+    <Compile Include="Services\Ocr\GlmOcrModule.cs" />
+    <Compile Include="Services\Ocr\GlmOcrResponse.cs" />
+    <Compile Include="Services\Ocr\GlmOcrInput.cs" />
+    <EmbeddedResource Include="Services\Ocr\GlmOcrModulePin.json"><LogicalName>Kiritori.Services.Ocr.GlmOcrModulePin.json</LogicalName></EmbeddedResource>
+    <EmbeddedResource Include="Services\Ocr\OcrModulePin.json"><LogicalName>Kiritori.Services.Ocr.OcrModulePin.json</LogicalName></EmbeddedResource>
+    <EmbeddedResource Include="Services\Ocr\History\paddle\*.json"><LogicalName>Kiritori.Services.Ocr.OcrModulePin.json.History.%(Filename)%(Extension)</LogicalName></EmbeddedResource>
+    <EmbeddedResource Include="Services\Ocr\History\glm\*.json"><LogicalName>Kiritori.Services.Ocr.GlmOcrModulePin.json.History.%(Filename)%(Extension)</LogicalName></EmbeddedResource>
+    <Compile Include="Services\Ocr\OcrTilePlanner.cs" />
     <Compile Include="Services\Ocr\OcrService.cs" />
     <Compile Include="Services\Ocr\WindowsOcrProvider.cs" />
     <Compile Include="Helpers\PackageHelper.cs" />
@@ -303,9 +314,6 @@
     </Compile>
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
-    <!-- >>> added: 生成されるバージョン情報コードをコンパイルに含める -->
-    <Compile Include="Properties\VersionInfo.g.cs" Condition="Exists('Properties\VersionInfo.g.cs')" />
-    <!-- <<< added -->
     <Compile Include="Startup\StartupManager.cs" />
     <Compile Include="Startup\ShellLinkWriter.cs" />
     <Compile Include="Views\SnapWindow\SnapWindow.DragDrop.cs">
@@ -316,6 +324,9 @@
     </Compile>
     <Compile Include="Views\SnapWindow\SnapWindow.ImageEffects.cs">
       <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="Views\SnapWindow\SnapWindow.TextSelection.cs">
+      <DependentUpon>SnapWindow.cs</DependentUpon>
     </Compile>
     <Compile Include="Views\SnapWindow\SnapWindow.Hotkeys.cs">
       <SubType>Form</SubType>
@@ -338,6 +349,8 @@
     <Compile Include="Views\SnapWindow\SnapWindow.Settings.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="Views\SnapWindow\SnapViewportPictureBox.cs" />
+    <Compile Include="Views\SnapWindow\SnapZoomMotion.cs" />
     <Compile Include="Views\SnapWindow\SnapWindow.Zoom.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -383,35 +396,19 @@
     <Content Include="FodyWeavers.xml" />
     <Content Include="kiritori.ico" />
     <Content Include="resources\kiritori.ico" />
+    <None Include="resources\icon_app_256.png" />
     <None Include="resources\icon_128x128.png" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="ThirdParty\*\LICENSE.txt" />
+    <EmbeddedResource Include="ThirdParty\*\NOTICE.txt" />
     <EmbeddedResource Include="ThirdParty\thirdparty.json" />
-  </ItemGroup>
-  <ItemGroup>
-    <BootstrapperPackage Include=".NETFramework,Version=v4.5">
-      <Visible>False</Visible>
-      <ProductName>Microsoft .NET Framework 4.5 %28x86 および x64%29</ProductName>
-      <Install>true</Install>
-    </BootstrapperPackage>
-    <BootstrapperPackage Include="Microsoft.Net.Client.3.5">
-      <Visible>False</Visible>
-      <ProductName>.NET Framework 3.5 SP1 Client Profile</ProductName>
-      <Install>false</Install>
-    </BootstrapperPackage>
-    <BootstrapperPackage Include="Microsoft.Net.Framework.3.5.SP1">
-      <Visible>False</Visible>
-      <ProductName>.NET Framework 3.5 SP1</ProductName>
-      <Install>false</Install>
-    </BootstrapperPackage>
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.WinUI.Notifications">
       <Version>7.1.2</Version>
     </PackageReference>
     <PackageReference Include="Microsoft.Windows.SDK.Contracts" Version="10.0.19041.1" />
-    <PackageReference Include="Svg" Version="3.4.8" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Costura.Fody">
@@ -422,85 +419,68 @@
       <Version>6.9.3</Version>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
-    <PackageReference Include="ILRepack.MSBuild.Task" Version="2.0.13" PrivateAssets="All" />
     <PackageReference Include="Vortice.Direct3D11" Version="1.9.143" />
+    <PackageReference Include="System.Reflection.Metadata" Version="8.0.0" />
   </ItemGroup>
-  <!-- <Target Name="AfterBuild">
+  <!-- Standalone EXE must embed the satellite from this build, not the
+       checked-in historical i18n binary. PrepareResources runs ResGen before
+       _GenerateCompileInputs, and we link the current Japanese resource
+       into a satellite with the same base assembly version before Csc. -->
+  <Target Name="PrepareEmbeddedJapaneseSatellite" BeforeTargets="_GenerateCompileInputs"
+          DependsOnTargets="PrepareResources" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_KiritoriEmbeddedJaDir>$(IntermediateOutputPath)embedded-ja\</_KiritoriEmbeddedJaDir>
+    </PropertyGroup>
     <ItemGroup>
-      <AssembliesToMerge Include="$(TargetPath)" />
-      <AssembliesToMerge Include="$(TargetDir)System.ValueTuple.dll"
-                        Condition="Exists('$(TargetDir)System.ValueTuple.dll')" />
+      <_KiritoriJaResource Include="@(EmbeddedResource->'%(OutputResource)')"
+                           Condition="'%(EmbeddedResource.WithCulture)' == 'true' and '%(EmbeddedResource.Culture)' == 'ja' and '%(EmbeddedResource.Type)' == 'Resx'" />
     </ItemGroup>
-    <ILRepack
-        Condition="Exists('$(TargetDir)System.ValueTuple.dll')"
-        OutputFile="$(TargetDir)Kiritori.merged.exe"
-        InputAssemblies="@(AssembliesToMerge)"
-        Internalize="true"
-        Parallel="true" />
-    <Copy Condition="Exists('$(TargetDir)Kiritori.merged.exe')"
-          SourceFiles="$(TargetDir)Kiritori.merged.exe"
-          DestinationFiles="$(TargetPath)"
-          OverwriteReadOnlyFiles="true" />
-    <Delete Condition="Exists('$(TargetDir)Kiritori.merged.exe')"
-            Files="$(TargetDir)Kiritori.merged.exe" />
-    <Delete Condition="Exists('$(TargetDir)System.ValueTuple.dll')"
-            Files="$(TargetDir)System.ValueTuple.dll" ContinueOnError="true" />
+    <Error Condition="'@(_KiritoriJaResource)' == ''" Text="Japanese resources were not compiled." />
+    <MakeDir Directories="$(_KiritoriEmbeddedJaDir)" />
+    <AL Culture="ja" EmbedResources="@(_KiritoriJaResource)"
+        OutputAssembly="$(_KiritoriEmbeddedJaDir)$(AssemblyName).resources.dll"
+        TargetType="library" Version="$(AssemblyVersion)" SdkToolsPath="$(TargetFrameworkSDKToolsDirectory)" />
     <ItemGroup>
-      <ValueTupleLeftovers Include="$(TargetDir)System.ValueTuple.pdb;$(TargetDir)System.ValueTuple.xml" />
+      <EmbeddedResource Include="$(_KiritoriEmbeddedJaDir)$(AssemblyName).resources.dll">
+        <LogicalName>Kiritori.i18n.ja.Kiritori.resources.dll</LogicalName>
+        <WithCulture>false</WithCulture>
+        <Type>Non-Resx</Type>
+      </EmbeddedResource>
+      <FileWrites Include="$(_KiritoriEmbeddedJaDir)$(AssemblyName).resources.dll" />
     </ItemGroup>
-    <Delete Files="@(ValueTupleLeftovers)" ContinueOnError="true" />
-  </Target> -->
-  <Target Name="CopySatellitesToI18n" AfterTargets="Build">
-    <!-- 例: obj\Debug\ja\Kiritori.resources.dll, obj\Release\fr\Kiritori.resources.dll ... -->
-    <ItemGroup>
-      <_SatDlls Include="$(IntermediateOutputPath)**\$(AssemblyName).resources.dll" />
-    </ItemGroup>
-    <!-- 出力先のフォルダ作成 (bin\...\i18n\ja など) -->
-    <MakeDir Directories="@(_SatDlls->'$(TargetDir)i18n\%(RecursiveDir)')" />
-    <!-- i18n\{cul}\Kiritori.resources.dll へコピー -->
-    <Copy SourceFiles="@(_SatDlls)" DestinationFiles="@(_SatDlls->'$(TargetDir)i18n\%(RecursiveDir)$(AssemblyName).resources.dll')" SkipUnchangedFiles="true" />
-    <!-- ログ（任意） -->
-    <Message Text="i18n へコピー: @(_SatDlls->'%(RecursiveDir)$(AssemblyName).resources.dll')" Importance="High" />
   </Target>
-  <ItemGroup>
-    <!-- 例: ja を埋め込む -->
-    <EmbeddedResource Include="i18n\ja\Kiritori.resources.dll">
-      <LogicalName>Kiritori.i18n.ja.Kiritori.resources.dll</LogicalName>
-    </EmbeddedResource>
-    <!-- 他言語も同様に LogicalName を設定 -->
-  </ItemGroup>
   <!-- <ItemGroup>
     <Content Include="ThirdParty\ffmpeg\ffmpeg.exe">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup> -->
   <ItemGroup>
-    <Content Include="ThirdPartyManifests\*.json">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </Content>
-  </ItemGroup>
-  <ItemGroup>
     <EmbeddedResource Include="ThirdPartyManifests\*.json" />
   </ItemGroup>
   <ItemGroup>
     <WCFMetadata Include="Connected Services\" />
   </ItemGroup>
-  <!-- >>> added: g.cs 生成（ビルド前）＆ クリーン時の削除 -->
-  <Target Name="GenerateVersionInfo" BeforeTargets="BeforeBuild" Condition="'$(UserVersion)' != '' OR '$(EmbedVersionInfo)' == 'true'">
-    <PropertyGroup>
-      <_tmpl>Properties\VersionInfo.Template.cs</_tmpl>
-      <_out>Properties\VersionInfo.g.cs</_out>
-    </PropertyGroup>
-    <!-- テンプレが無い場合は明示エラー -->
-    <Error Condition="!Exists('$(_tmpl)')" Text="Missing $(_tmpl). Add the template file." />
-    <Message Text="Embedding version: AV=$(AssemblyVersion), FV=$(FileVersion), IV=$(InformationalVersion), YEAR=$(BuildYear)" Importance="High" />
-    <!-- ※ ^ を使わず 1 行で渡す。; 区切りで十分です -->
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -Command &quot;$t=Get-Content '$(_tmpl)' -Raw; $t=$t -replace '\$ASMVER\$', '$(AssemblyVersion)'; $t=$t -replace '\$FILEVER\$', '$(FileVersion)'; $t=$t -replace '\$INFOVER\$', '$(InformationalVersion)'; $t=$t -replace '\$YEAR\$', '$(BuildYear)'; Set-Content '$(_out)' $t -Encoding UTF8;&quot;" />
+  <!-- Generate attributes in obj, not a tracked source file. Always generate
+       for clean, incremental and direct Visual Studio builds alike. -->
+  <Target Name="GenerateKiritoriVersionAttributes" BeforeTargets="CoreCompile">
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <ItemGroup>
+      <_KiritoriVersionAttribute Include="System.Reflection.AssemblyVersionAttribute">
+        <_Parameter1>$(AssemblyVersion)</_Parameter1>
+      </_KiritoriVersionAttribute>
+      <_KiritoriVersionAttribute Include="System.Reflection.AssemblyFileVersionAttribute">
+        <_Parameter1>$(FileVersion)</_Parameter1>
+      </_KiritoriVersionAttribute>
+      <_KiritoriVersionAttribute Include="System.Reflection.AssemblyInformationalVersionAttribute">
+        <_Parameter1>$(InformationalVersion)</_Parameter1>
+      </_KiritoriVersionAttribute>
+    </ItemGroup>
+    <WriteCodeFragment Language="C#" AssemblyAttributes="@(_KiritoriVersionAttribute)"
+                       OutputFile="$(IntermediateOutputPath)Kiritori.Version.g.cs">
+      <Output TaskParameter="OutputFile" ItemName="Compile" />
+      <Output TaskParameter="OutputFile" ItemName="FileWrites" />
+    </WriteCodeFragment>
   </Target>
-  <Target Name="CleanGeneratedVersionInfo" AfterTargets="Clean" Condition="'$(UserVersion)' != '' OR '$(EmbedVersionInfo)' == 'true'">
-    <Delete Files="Properties\VersionInfo.g.cs" ContinueOnError="true" />
-  </Target>
-  <!-- <<< added -->
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <!-- To modify your build process, add your task inside one of the targets below and uncomment it. 
       Other similar extension points exist, see Microsoft.Common.targets.

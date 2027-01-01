@@ -3,56 +3,228 @@
     {
       "id": "ffmpeg",
       "name": "FFmpeg",
-      "version": "8.0.3",
-      "license": "LGPL-2.1-or-later",
+      "version": "9.1 (package 1)",
+      "license": "GPL-3.0-or-later",
       "projectUrl": "https://ffmpeg.org/",
-      "licenseUrl": "https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html",
-      "licenseRes": "ThirdParty/FFmpeg/LICENSE.txt"
+      "licenseUrl": "https://www.gnu.org/licenses/gpl-3.0.html",
+      "licenseRes": "ThirdParty/FFmpeg/LICENSE.txt",
+      "distribution": "optional-managed",
+      "sourceUrl": "https://github.com/mmiyaji/Kiritori-win/releases/download/ffmpeg-9.1.0-r1/ffmpeg-9.1.0-r1-source.tar.xz",
+      "sourceSha256": "F80606622FCF7A913086656DFFA3465789DC8892D981466DC40C2DDAB35E39C2",
+      "sourceSize": 13375288
     },
     {
       "id": "vortice-windows",
       "name": "Vortice.Windows",
-      "version": "1.9.143",
+      "version": "1.9.143; Mathematics 1.3.21",
       "license": "MIT",
       "projectUrl": "https://github.com/amerkoleci/Vortice.Windows",
       "licenseUrl": "https://opensource.org/license/mit/",
-      "licenseRes": "ThirdParty/Vortice/LICENSE.txt"
+      "licenseRes": "ThirdParty/Vortice/LICENSE.txt",
+      "packages": [
+        {
+          "id": "Vortice.Direct3D11",
+          "version": "1.9.143",
+          "licenseRes": "ThirdParty/Vortice/LICENSE.txt",
+          "licenseSha256": "9C19524FAC3102021EF644E252C5279F4AD6A0FB9C7BF30F94E6BFD5B14E5C90",
+          "licenseOrigin": "https://raw.githubusercontent.com/amerkoleci/Vortice.Windows/6a3a35c0784dad882205ce10b14f768fe8bc5ec6/LICENSE",
+          "copyright": "Copyright ﾂｩ 2019-2021 Amer Koleci and Contributors"
+        },
+        {
+          "id": "Vortice.DirectX",
+          "version": "1.9.143",
+          "licenseRes": "ThirdParty/Vortice/LICENSE.txt",
+          "licenseSha256": "9C19524FAC3102021EF644E252C5279F4AD6A0FB9C7BF30F94E6BFD5B14E5C90",
+          "licenseOrigin": "https://raw.githubusercontent.com/amerkoleci/Vortice.Windows/6a3a35c0784dad882205ce10b14f768fe8bc5ec6/LICENSE",
+          "copyright": "Copyright ﾂｩ 2019-2021 Amer Koleci and Contributors"
+        },
+        {
+          "id": "Vortice.DXGI",
+          "version": "1.9.143",
+          "licenseRes": "ThirdParty/Vortice/LICENSE.txt",
+          "licenseSha256": "9C19524FAC3102021EF644E252C5279F4AD6A0FB9C7BF30F94E6BFD5B14E5C90",
+          "licenseOrigin": "https://raw.githubusercontent.com/amerkoleci/Vortice.Windows/6a3a35c0784dad882205ce10b14f768fe8bc5ec6/LICENSE",
+          "copyright": "Copyright ﾂｩ 2019-2021 Amer Koleci and Contributors"
+        },
+        {
+          "id": "Vortice.Mathematics",
+          "version": "1.3.21",
+          "licenseRes": "ThirdParty/VorticeMathematics/LICENSE.txt",
+          "licenseSha256": "799F04BA99FCB923C8DAA28D5D68B92B074195D25ABE63C8E8423E9FFAF6DA15",
+          "licenseOrigin": "https://raw.githubusercontent.com/amerkoleci/Vortice.Mathematics/a48ceff5273d7d2cd659194eb1ff74387cec1977/LICENSE",
+          "copyright": "Copyright ﾂｩ 2019-2021 Amer Koleci and contributors."
+        }
+      ]
     },
     {
       "id": "sharpgen-runtime",
-      "name": "SharpGen.Runtime",
+      "name": "SharpGen.Runtime / SharpGen.Runtime.COM",
       "version": "2.0.0-beta.9",
       "license": "MIT",
       "projectUrl": "https://github.com/SharpGenTools/SharpGenTools",
       "licenseUrl": "https://opensource.org/license/mit/",
-      "licenseRes": "ThirdParty/SharpGen/LICENSE.txt"
+      "licenseRes": "ThirdParty/SharpGen/LICENSE.txt",
+      "packages": [
+        {
+          "id": "SharpGen.Runtime",
+          "version": "2.0.0-beta.9",
+          "licenseRes": "ThirdParty/SharpGen/LICENSE.txt",
+          "licenseSha256": "1CC7ABD1E97575838535484BEF6E4AB14E81681DDF7837672ACEDE5FCA1D4E30",
+          "licenseOrigin": "https://raw.githubusercontent.com/SharpGenTools/SharpGenTools/fe286fc05db168114da936b641034e074bbc10ca/LICENSE.txt",
+          "copyright": "(c) 2010-2017 Alexandre Mutel, 2017-2018 Jeremy Koritzinsky"
+        },
+        {
+          "id": "SharpGen.Runtime.COM",
+          "version": "2.0.0-beta.9",
+          "licenseRes": "ThirdParty/SharpGenCOM/LICENSE.txt",
+          "licenseSha256": "1CC7ABD1E97575838535484BEF6E4AB14E81681DDF7837672ACEDE5FCA1D4E30",
+          "licenseOrigin": "https://raw.githubusercontent.com/SharpGenTools/SharpGen.Runtime.COM/7da33e7a23ea8660e8e1fb1bdd4c4f0d64afd264/LICENSE.txt",
+          "copyright": "(c) 2018 Jeremy Koritzinsky"
+        }
+      ]
     },
     {
-      "id": "lucide-icons",
-      "name": "Lucide Icons (annotation toolbar)",
-      "version": "current upstream icon asset",
-      "license": "ISC",
-      "projectUrl": "https://github.com/lucide-icons/lucide",
-      "licenseUrl": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
-      "licenseRes": "ThirdParty/Lucide/LICENSE.txt"
-    },
-    {
-      "id": "svg",
-      "name": "SVG.NET",
-      "version": "3.4.8",
-      "license": "MS-PL",
-      "projectUrl": "https://github.com/svg-net/SVG",
-      "licenseUrl": "https://licenses.nuget.org/MS-PL",
-      "licenseRes": "ThirdParty/Svg/LICENSE.txt"
-    },
-    {
-      "id": "excss",
-      "name": "ExCSS",
-      "version": "4.2.3",
+      "id": "system-reflection-metadata",
+      "name": "System.Reflection.Metadata",
+      "version": "8.0.0",
       "license": "MIT",
-      "projectUrl": "https://github.com/TylerBrinks/ExCSS",
+      "projectUrl": "https://dot.net/",
       "licenseUrl": "https://licenses.nuget.org/MIT",
-      "licenseRes": "ThirdParty/ExCSS/LICENSE.txt"
+      "licenseRes": "ThirdParty/MicrosoftMetadata/LICENSE.txt",
+      "packages": [
+        {
+          "id": "System.Reflection.Metadata",
+          "version": "8.0.0"
+        }
+      ],
+      "noticeRes": "ThirdParty/MicrosoftMetadata/NOTICE.txt"
+    },
+    {
+      "id": "system-collections-immutable",
+      "name": "System.Collections.Immutable",
+      "version": "8.0.0",
+      "license": "MIT",
+      "projectUrl": "https://dot.net/",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "licenseRes": "ThirdParty/MicrosoftMetadata/LICENSE.txt",
+      "packages": [
+        {
+          "id": "System.Collections.Immutable",
+          "version": "8.0.0"
+        }
+      ],
+      "noticeRes": "ThirdParty/MicrosoftMetadata/NOTICE.txt"
+    },
+    {
+      "id": "communitytoolkit-winui-notifications",
+      "name": "CommunityToolkit.WinUI.Notifications",
+      "version": "7.1.2",
+      "license": "MIT",
+      "projectUrl": "https://github.com/CommunityToolkit/WindowsCommunityToolkit",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "licenseRes": "ThirdParty/CommunityToolkitNotifications/LICENSE.txt",
+      "packages": [
+        {
+          "id": "CommunityToolkit.WinUI.Notifications",
+          "version": "7.1.2"
+        }
+      ]
+    },
+    {
+      "id": "system-buffers",
+      "name": "System.Buffers",
+      "version": "4.5.1",
+      "license": "MIT",
+      "projectUrl": "https://dot.net/",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "licenseRes": "ThirdParty/SystemBuffers/LICENSE.txt",
+      "noticeRes": "ThirdParty/SystemBuffers/NOTICE.txt",
+      "packages": [
+        {
+          "id": "System.Buffers",
+          "version": "4.5.1"
+        }
+      ]
+    },
+    {
+      "id": "system-memory",
+      "name": "System.Memory",
+      "version": "4.5.5",
+      "license": "MIT",
+      "projectUrl": "https://dot.net/",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "licenseRes": "ThirdParty/SystemMemory/LICENSE.txt",
+      "noticeRes": "ThirdParty/SystemMemory/NOTICE.txt",
+      "packages": [
+        {
+          "id": "System.Memory",
+          "version": "4.5.5"
+        }
+      ]
+    },
+    {
+      "id": "system-numerics-vectors",
+      "name": "System.Numerics.Vectors",
+      "version": "4.5.0",
+      "license": "MIT",
+      "projectUrl": "https://dot.net/",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "licenseRes": "ThirdParty/SystemNumericsVectors/LICENSE.txt",
+      "noticeRes": "ThirdParty/SystemNumericsVectors/NOTICE.txt",
+      "packages": [
+        {
+          "id": "System.Numerics.Vectors",
+          "version": "4.5.0"
+        }
+      ]
+    },
+    {
+      "id": "system-runtime-compilerservices-unsafe",
+      "name": "System.Runtime.CompilerServices.Unsafe",
+      "version": "6.0.0",
+      "license": "MIT",
+      "projectUrl": "https://dot.net/",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "licenseRes": "ThirdParty/SystemUnsafe/LICENSE.txt",
+      "noticeRes": "ThirdParty/SystemUnsafe/NOTICE.txt",
+      "packages": [
+        {
+          "id": "System.Runtime.CompilerServices.Unsafe",
+          "version": "6.0.0"
+        }
+      ]
+    },
+    {
+      "id": "system-valuetuple",
+      "name": "System.ValueTuple",
+      "version": "4.5.0",
+      "license": "MIT",
+      "projectUrl": "https://dot.net/",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "packages": [
+        {
+          "id": "System.ValueTuple",
+          "version": "4.5.0"
+        }
+      ],
+      "licenseRes": "ThirdParty/SystemValueTuple/LICENSE.txt",
+      "noticeRes": "ThirdParty/SystemValueTuple/NOTICE.txt"
+    },
+    {
+      "id": "microsoft-bcl-hashcode",
+      "name": "Microsoft.Bcl.HashCode",
+      "version": "1.1.1",
+      "license": "MIT",
+      "projectUrl": "https://github.com/dotnet/corefx",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "packages": [
+        {
+          "id": "Microsoft.Bcl.HashCode",
+          "version": "1.1.1"
+        }
+      ],
+      "licenseRes": "ThirdParty/BclHashCode/LICENSE.txt",
+      "noticeRes": "ThirdParty/BclHashCode/NOTICE.txt"
     }
   ]
 }

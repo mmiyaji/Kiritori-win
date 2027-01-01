@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Reflection;
@@ -58,6 +58,8 @@ namespace Kiritori
         private void BeginAnnotationHistoryChange(bool includeDefaults = true)
         {
             if (_annotationPendingHistory != null) return;
+            ReleaseResizePreviewCache(restoreSource: true);
+            EndTextSelection();
             _annotationPendingHistory = new AnnotationHistorySnapshot(this);
             _annotationPendingHistoryIncludesDefaults = includeDefaults;
         }
@@ -113,9 +115,12 @@ namespace Kiritori
 
         private void RestoreAnnotationSnapshot(AnnotationHistorySnapshot snapshot)
         {
+            ReleaseResizePreviewCache(restoreSource: true);
+            EndTextSelection();
             _annotations.Clear();
             foreach (var shape in snapshot.Shapes) _annotations.Add(shape.Clone());
-            _selectedAnnotationIndex = AnnotationSelectionState.NormalizeIndex(snapshot.SelectedIndex, _annotations.Count);
+            _selectedAnnotationIndex = _annotationMode && _annotationTool != AnnotationTool.Move
+                ? -1 : AnnotationSelectionState.NormalizeIndex(snapshot.SelectedIndex, _annotations.Count);
             _hoverAnnotationIndex = -1;
             _annotationPreview = null;
             _annotationStrokeWidth = snapshot.StrokeWidth;
@@ -143,6 +148,7 @@ namespace Kiritori
 
         private void UndoLastAnnotation()
         {
+            if (!CommitInlineText()) return;
             if (_annotationDragging) CancelAnnotationDrag();
             if (!CanUndoAnnotations) return;
             _annotationRedoHistory.Add(new AnnotationHistorySnapshot(this));
@@ -150,11 +156,11 @@ namespace Kiritori
             var snapshot = _annotationUndoHistory[index];
             _annotationUndoHistory.RemoveAt(index);
             RestoreAnnotationSnapshot(snapshot);
-            ShowOverlay("ANNOTATION UNDONE");
         }
 
         private void RedoAnnotation()
         {
+            if (!CommitInlineText()) return;
             if (_annotationDragging) CancelAnnotationDrag();
             if (!CanRedoAnnotations) return;
             _annotationUndoHistory.Add(new AnnotationHistorySnapshot(this));
@@ -163,7 +169,6 @@ namespace Kiritori
             var snapshot = _annotationRedoHistory[index];
             _annotationRedoHistory.RemoveAt(index);
             RestoreAnnotationSnapshot(snapshot);
-            ShowOverlay("ANNOTATION REDONE");
         }
     }
 }

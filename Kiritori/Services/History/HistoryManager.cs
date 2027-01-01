@@ -15,6 +15,7 @@ namespace Kiritori.Services.History
     {
         public string Path;
         public Bitmap Thumb;
+        internal bool RetentionProtected;
         public DateTime LoadedAt;     // いつ履歴に積んだか
         public Size Resolution;   // 画像解像度
         public LoadMethod Method;     // Path / Capture / Clipboard

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -7,135 +7,28 @@ namespace Kiritori.Views.LiveCapture
 {
     internal static class WindowAligner
     {
-        public static void MoveFormToMatchClient(Form f, Rectangle clientScreenRect, bool topMost)
+        // In a PMv2 process both HWND and target coordinates are physical.
+        // Moving to a monitor can change non-client insets; remeasure rather
+        // than converting the absolute origin through a DPI ratio.
+        public static void AlignClientTopLeftPhysical(Form form, Point target)
         {
-            if (f == null) return;
-            if (clientScreenRect.Width <= 0 || clientScreenRect.Height <= 0) return;
-
-            var style = GetWindowLong(f.Handle, GWL_STYLE);
-            var ex    = GetWindowLong(f.Handle, GWL_EXSTYLE);
-
-            var r = new RECT { left = 0, top = 0, right = clientScreenRect.Width, bottom = clientScreenRect.Height };
-
-            // DPI対応版が使えるなら優先
-            if (!AdjustWindowRectExForDpiSafe(ref r, (uint)style, HasMenu(f), (uint)ex, GetDpiForWindowSafe(f.Handle)))
+            var handle = form.Handle;
+            for (int attempt = 0; attempt < 4; attempt++)
             {
-                AdjustWindowRectEx(ref r, (uint)style, HasMenu(f), (uint)ex);
+                var client = new POINT();
+                if (!ClientToScreen(handle, ref client) || !GetWindowRect(handle, out RECT window)) return;
+                int dx = target.X - client.X, dy = target.Y - client.Y;
+                if (dx == 0 && dy == 0) return;
+                if (!SetWindowPos(handle, IntPtr.Zero, window.Left + dx, window.Top + dy, 0, 0,
+                    0x0001 | 0x0004 | 0x0010)) return; // NOSIZE | NOZORDER | NOACTIVATE
             }
-
-            int winW = r.right - r.left;
-            int winH = r.bottom - r.top;
-            int winX = clientScreenRect.Left + r.left; // r.left/top は負値(枠ぶん)
-            int winY = clientScreenRect.Top  + r.top;
-
-            f.TopMost = topMost;
-            f.SetBounds(winX, winY, winW, winH);
         }
 
-        public static void ResizeFormClientAt(Form f, Point clientTopLeftScreenLogical, Size clientSizeLogical, bool topMost)
-        {
-            var style = GetWindowLong(f.Handle, GWL_STYLE);
-            var ex    = GetWindowLong(f.Handle, GWL_EXSTYLE);
-
-            var r = new RECT { left = 0, top = 0, right = clientSizeLogical.Width, bottom = clientSizeLogical.Height };
-            var ok = AdjustWindowRectForFormSafe(ref r, (uint)style, f.MainMenuStrip != null, (uint)ex, GetDpiForWindowSafe(f.Handle));
-
-            int w = r.right - r.left;
-            int h = r.bottom - r.top;
-            int x = clientTopLeftScreenLogical.X + r.left;
-            int y = clientTopLeftScreenLogical.Y + r.top;
-
-            f.TopMost = topMost;
-            f.SetBounds(x, y, w, h);
-        }
-        public static void ResizeFormClientKeepTopLeft(Form f, Size newClientSizeLogical, bool topMost)
-        {
-            var style = GetWindowLong(f.Handle, GWL_STYLE);
-            var ex    = GetWindowLong(f.Handle, GWL_EXSTYLE);
-
-            // 新しいクライアントサイズに必要なウィンドウ外形（枠込み）を算出
-            var r = new RECT { left = 0, top = 0, right = newClientSizeLogical.Width, bottom = newClientSizeLogical.Height };
-            AdjustWindowRectForFormSafe(ref r, (uint)style, f.MainMenuStrip != null, (uint)ex, GetDpiForWindowSafe(f.Handle));
-
-            int w = r.right - r.left;
-            int h = r.bottom - r.top;
-
-            // 今のクライアント左上（スクリーン論理座標）を取得して“その場”
-            var tl = f.PointToScreen(Point.Empty);
-            int x = tl.X + r.left;  // r.left/top は通常マイナス（枠ぶん）
-            int y = tl.Y + r.top;
-
-            f.TopMost = topMost;
-            f.SetBounds(x, y, w, h);
-        }
-
-        // （オプション）中心を固定してズームしたい場合
-        public static void ResizeFormClientKeepCenter(Form f, Size newClientSizeLogical, bool topMost)
-        {
-            var style = GetWindowLong(f.Handle, GWL_STYLE);
-            var ex    = GetWindowLong(f.Handle, GWL_EXSTYLE);
-
-            var r = new RECT { left = 0, top = 0, right = newClientSizeLogical.Width, bottom = newClientSizeLogical.Height };
-            AdjustWindowRectForFormSafe(ref r, (uint)style, f.MainMenuStrip != null, (uint)ex, GetDpiForWindowSafe(f.Handle));
-
-            int w = r.right - r.left;
-            int h = r.bottom - r.top;
-
-            // 現在のクライアントの中心を基準に
-            var tl = f.PointToScreen(Point.Empty);
-            var curClient = new Rectangle(tl, f.ClientSize);
-            var curCenter = new Point(curClient.Left + curClient.Width/2, curClient.Top + curClient.Height/2);
-
-            int x = curCenter.X - (w - (r.left)) / 2 - (-r.left);
-            int y = curCenter.Y - (h - (r.top))  / 2 - (-r.top);
-
-            f.TopMost = topMost;
-            f.SetBounds(x, y, w, h);
-        }
-
-        // ---- ここが欠けていた安全ラッパー ----
-        public static bool AdjustWindowRectForFormSafe(ref RECT r, uint style, bool hasMenu, uint ex, uint dpi)
-        {
-            // Windows 10 1607+ なら DPI 対応版を試す
-            if (AdjustWindowRectExForDpiSafe(ref r, style, hasMenu, ex, dpi))
-                return true;
-
-            // フォールバック（DPI非対応だが広く使える）
-            return AdjustWindowRectEx(ref r, style, hasMenu, ex);
-        }
-
-        private static bool HasMenu(Form f) => f.MainMenuStrip != null;
-
-        // ---- P/Invoke ----
-        private const int GWL_STYLE   = -16;
-        private const int GWL_EXSTYLE = -20;
-
+        [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window, ref POINT point);
+        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out RECT rect);
         [DllImport("user32.dll", SetLastError = true)]
-        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool AdjustWindowRectEx(ref RECT lpRect, uint dwStyle, bool bMenu, uint dwExStyle);
-
-        // Win10 1607+（存在しないOSでも呼び出し例外を握りつぶしてフォールバック）
-        [DllImport("user32.dll", SetLastError = true, EntryPoint = "AdjustWindowRectExForDpi")]
-        private static extern bool AdjustWindowRectExForDpi_Native(ref RECT lpRect, uint dwStyle, bool bMenu, uint dwExStyle, uint dpi);
-
-        private static bool AdjustWindowRectExForDpiSafe(ref RECT r, uint style, bool menu, uint ex, uint dpi)
-        {
-            try { return AdjustWindowRectExForDpi_Native(ref r, style, menu, ex, dpi); }
-            catch { return false; }
-        }
-
-        // Win10 1607+
-        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hWnd);
-
-        public static uint GetDpiForWindowSafe(IntPtr hWnd)
-        {
-            try { var v = GetDpiForWindow(hWnd); return v != 0 ? v : 96u; }
-            catch { return 96u; }
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct RECT { public int left, top, right, bottom; }
+        private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int w, int h, uint flags);
     }
 }

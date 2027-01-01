@@ -33,6 +33,30 @@ namespace Kiritori.Helpers
             }
         }
 
+        // Verify the lexical boundary and every existing path component,
+        // including the root itself. Never traverse a junction/symlink when
+        // installing, verifying, moving or deleting managed module files.
+        internal static void EnsureNoReparseUnder(string root, string candidate)
+        {
+            var fullRoot = NormalizeRoot(root);
+            var full = Path.GetFullPath(candidate);
+            if (!string.Equals(fullRoot, full, StringComparison.OrdinalIgnoreCase) &&
+                !IsStrictlyUnderNormalized(fullRoot, full))
+                throw new IOException("Module path outside root.");
+            for (var path = full; path != null; path = Path.GetDirectoryName(path))
+            {
+                try
+                {
+                    if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                        throw new IOException("Module reparse paths are not supported.");
+                }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+                if (string.Equals(path, fullRoot, StringComparison.OrdinalIgnoreCase)) return;
+            }
+            throw new IOException("Module path outside root.");
+        }
+
         private static string NormalizeRoot(string root)
         {
             return Path.GetFullPath(root)

@@ -59,6 +59,9 @@
     <Setting Name="ShowNotificationOnCapture" Type="System.Boolean" Scope="User">
       <Value Profile="(Default)">False</Value>
     </Setting>
+    <Setting Name="UiTheme" Type="System.String" Scope="User">
+      <Value Profile="(Default)">Light</Value>
+    </Setting>
     <Setting Name="UICulture" Type="System.String" Scope="User">
       <Value Profile="(Default)">en</Value>
     </Setting>
@@ -175,6 +178,12 @@
     </Setting>
     <Setting Name="LogViewAutoScroll" Type="System.Boolean" Scope="User">
       <Value Profile="(Default)">True</Value>
+    </Setting>
+    <Setting Name="AnnotationArrowStyle" Type="System.String" Scope="User">
+      <Value Profile="(Default)">Tapered</Value>
+    </Setting>
+    <Setting Name="WindowOperationShortcuts" Type="System.String" Scope="User">
+      <Value Profile="(Default)" />
     </Setting>
   </Settings>
 </SettingsFile>

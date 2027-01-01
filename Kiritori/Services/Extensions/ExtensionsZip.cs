@@ -1,50 +1,36 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Threading;
 
 namespace Kiritori.Services.Extensions
 {
     internal static class ExtensionsZip
     {
-        public static void ExtractZipAllowOverwrite(string zipPath, string targetDir)
+        // Official tool archives contain a small, exact flat file allowlist.
+        // Never extract arbitrary paths or overwrite active files.
+        public static void ExtractVerified(string zipPath, string targetDir, ExtensionManifest manifest, CancellationToken ct)
         {
-            var root = Path.GetFullPath(targetDir);
-            if (!root.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
-                root += Path.DirectorySeparatorChar;
-            Directory.CreateDirectory(root);
-
-            using (var za = ZipFile.OpenRead(zipPath))
+            var expected = new HashSet<string>(manifest.Install.Files, StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var archive = ZipFile.OpenRead(zipPath))
             {
-                foreach (var entry in za.Entries)
+                foreach (var entry in archive.Entries)
                 {
-                    var destPath = Path.Combine(root, entry.FullName);
-                    var full = Path.GetFullPath(destPath);
-                    if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("Invalid zip entry path.");
-
-                    // ディレクトリ判定
-                    if (string.IsNullOrEmpty(entry.Name))
-                    {
-                        Directory.CreateDirectory(full);
-                        continue;
-                    }
-
-                    var dir = Path.GetDirectoryName(full);
-                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-                    // 上書き抽出（ロック時は一度削除を試す）
-                    try
-                    {
-                        entry.ExtractToFile(full, overwrite: true);
-                    }
-                    catch (IOException)
-                    {
-                        try { File.SetAttributes(full, FileAttributes.Normal); } catch { }
-                        try { File.Delete(full); } catch { }
-                        entry.ExtractToFile(full, overwrite: false);
-                    }
+                    ct.ThrowIfCancellationRequested();
+                    var name = entry.FullName;
+                    if (!expected.Contains(name) || !seen.Add(name) || entry.Length != manifest.Install.FileSizes[name])
+                        throw new InvalidDataException("Unexpected, duplicate or oversized module archive entry.");
+                    var destination = Path.Combine(targetDir, name);
+                    using (var source = entry.Open())
+                    using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        ExtensionsManager.CopyBounded(source, output, manifest.Install.FileSizes[name], null, ct);
+                    if (!ExtensionsUtil.VerifySha256(destination, manifest.Install.FileSha256[name]))
+                        throw new InvalidDataException("Module file SHA256 verification failed.");
                 }
             }
+            if (seen.Count != expected.Count) throw new InvalidDataException("Missing module archive entry.");
         }
     }
 }

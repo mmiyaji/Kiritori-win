@@ -14,6 +14,15 @@ namespace Kiritori.Helpers
         private const int ERROR_INSUFFICIENT_BUFFER = 122;   // 0x7A
 
         private static bool? _cached;
+        private static volatile bool _confirmedUnpackaged;
+
+        // Failure or an unexpected AppModel result is not positive proof
+        // of a portable process. Keep existing IsPackaged callers compatible.
+        internal static bool IsUnpackaged()
+        {
+            IsPackaged();
+            return _confirmedUnpackaged;
+        }
 
         public static bool IsPackaged()
         {
@@ -33,6 +42,7 @@ namespace Kiritori.Helpers
                 int rc = GetCurrentPackageFullName(ref length, null);
                 if (rc == APPMODEL_ERROR_NO_PACKAGE)
                 {
+                    _confirmedUnpackaged = true;
                     _cached = false;         // 非パッケージ実行
                     return false;
                 }

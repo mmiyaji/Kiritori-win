@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version without the v prefix
+        description: 'CalVer without v, e.g. 27.105.1 or 27.105.1-beta.1'
         required: false
         type: string
+      allow_legacy_version:
+        description: 'Explicitly rebuild an old numeric version'
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -17,14 +22,11 @@ permissions:
 jobs:
   package:
     runs-on: windows-latest
-
-    env:
-      CONFIGURATION: Release
-      PLATFORM: x64
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
@@ -34,84 +36,34 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Resolve version
-        id: version
+      - name: Build and verify unsigned artifacts
+        id: build
         shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          ALLOW_LEGACY_VERSION: ${{ inputs.allow_legacy_version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          $version = "${{ inputs.version }}"
+          $version = $env:REQUESTED_VERSION
           if ([string]::IsNullOrWhiteSpace($version)) {
-            $refName = "${{ github.ref_name }}"
-            $version = $refName.TrimStart('v')
+            if ($env:REF_TYPE -ne 'tag' -or !$env:REF_NAME.StartsWith('v')) {
+              throw 'Specify a version when building a branch.'
+            }
+            $version = $env:REF_NAME.Substring(1)
           }
-          if ($version -notmatch '^\d+\.\d+\.\d+$') {
-            throw "Version must use major.minor.patch format. Actual: '$version'"
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -cne "v$version") {
+            throw 'The requested version does not match the tag.'
           }
-          "version=$version" >> $env:GITHUB_OUTPUT
-          "package_version=$version.0" >> $env:GITHUB_OUTPUT
+          $legacy = $env:ALLOW_LEGACY_VERSION -eq 'true'
+          ./tools/Build-Release.ps1 -Version $version -AllowLegacyVersion:$legacy -Verification Full -OutputDirectory artifacts/package
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+          $result = Get-Content artifacts/package/build-manifest.json -Raw | ConvertFrom-Json
+          "version=$($result.version)" | Out-File -Encoding utf8 -Append $env:GITHUB_OUTPUT
 
-      - name: Restore packages
-        shell: pwsh
-        run: |
-          nuget restore Kiritori.sln
-          msbuild KiritoriPackage\KiritoriPackage.wapproj /t:Restore /m /p:Configuration=$env:CONFIGURATION /p:Platform=$env:PLATFORM
-
-      - name: Update manifest version
-        shell: pwsh
-        run: |
-          $path = Resolve-Path "KiritoriPackage\Package.appxmanifest"
-          [xml]$manifest = Get-Content $path
-          $manifest.Package.Identity.Version = "${{ steps.version.outputs.package_version }}"
-          $manifest.Save($path)
-
-      - name: Build application
-        shell: pwsh
-        run: >
-          msbuild Kiritori\Kiritori.csproj
-          /t:Build
-          /m
-          /p:Configuration=$env:CONFIGURATION
-          /p:Platform=$env:PLATFORM
-          /p:Version=${{ steps.version.outputs.version }}
-          /p:UserVersion=${{ steps.version.outputs.version }}
-          /p:EmbedVersionInfo=true
-          /p:SignManifests=false
-
-      - name: Run tests
-        shell: pwsh
-        run: dotnet test Kiritori.Tests\Kiritori.Tests.csproj --configuration Release --no-restore
-
-      - name: Build MSIX package
-        shell: pwsh
-        run: >
-          msbuild KiritoriPackage\KiritoriPackage.wapproj
-          /t:Publish
-          /m
-          /p:Configuration=$env:CONFIGURATION
-          /p:Platform=$env:PLATFORM
-          /p:AppxBundle=Always
-          /p:AppxBundlePlatforms=x64
-          /p:UapAppxPackageBuildMode=StoreUpload
-          /p:AppxPackageSigningEnabled=false
-          /p:SignManifests=false
-          /p:BuildProjectReferences=false
-          /p:UserVersion=${{ steps.version.outputs.version }}
-          /p:EmbedVersionInfo=true
-
-      - name: Stage artifacts
-        shell: pwsh
-        run: |
-          $artifactRoot = New-Item -ItemType Directory -Force -Path "artifacts\package"
-          Get-ChildItem -Path "KiritoriPackage" -Recurse -Include *.msix,*.msixbundle,*.msixupload,*.appx,*.appxbundle,*.appxupload |
-            Where-Object { $_.FullName -match '\\(bin|AppPackages)\\' } |
-            Copy-Item -Destination $artifactRoot -Force
-          Get-ChildItem $artifactRoot | ForEach-Object {
-            $hash = Get-FileHash -Algorithm SHA256 $_.FullName
-            "{0}  {1}" -f $hash.Hash, $_.Name
-          } | Set-Content -Encoding UTF8 (Join-Path $artifactRoot "SHA256SUMS.txt")
-
-      - name: Upload package artifacts
+      - name: Upload CI artifacts (not a release)
         uses: actions/upload-artifact@v4
         with:
-          name: kiritori-${{ steps.version.outputs.version }}-package
+          name: kiritori-${{ steps.build.outputs.version }}
           path: artifacts/package
           if-no-files-found: error

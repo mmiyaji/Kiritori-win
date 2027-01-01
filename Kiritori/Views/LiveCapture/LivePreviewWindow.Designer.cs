@@ -18,8 +18,11 @@ namespace Kiritori.Views.LiveCapture
         /// </summary>
         protected override void Dispose(bool disposing)
         {
-            if (disposing && (components != null))
-                components.Dispose();
+            if (disposing)
+            {
+                DisposeLiveResources();
+                components?.Dispose();
+            }
             base.Dispose(disposing);
         }
 

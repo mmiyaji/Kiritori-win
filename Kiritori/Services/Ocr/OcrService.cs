@@ -14,8 +14,7 @@ namespace Kiritori.Services.Ocr
         public OcrService()
         {
             _providers.Add(new WindowsOcrProvider());
-            //if (TesseractOcrProvider.CanLoad())
-            //    _providers.Add(new TesseractOcrProvider());
+            if (EnhancedOcrModule.IsPresent) _providers.Add(new EnhancedOcrProvider());
         }
 
         public IEnumerable<IOcrProvider> Providers { get { return _providers; } }

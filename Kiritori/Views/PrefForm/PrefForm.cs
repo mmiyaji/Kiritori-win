@@ -3,7 +3,6 @@ using Kiritori.Startup;
 using Kiritori.Views.Controls;
 using Kiritori.Services.Settings;
 using Kiritori.Services.Logging;
-using Kiritori.Services.Extensions;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -13,13 +12,11 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
-using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using System.Threading.Tasks;
 using System.Linq;
-using System.Text.RegularExpressions;
 using Windows.ApplicationModel;
 
 namespace Kiritori
@@ -42,6 +39,8 @@ namespace Kiritori
             => (_instance != null && !_instance.IsDisposed) ? _instance : null;
         private MainApplication _mainApp { get; set; } = null;
         private bool _initStartupToggle = false;
+        private bool _startupActualState;
+        private static readonly SemaphoreSlim StartupChangeGate = new SemaphoreSlim(1, 1);
         private bool _initLang = false;
         // private bool _loadingUi = false;
         private bool _isDirty = false;          // 何か設定が変わった
@@ -56,27 +55,30 @@ namespace Kiritori
         private HotkeySpec DEF_HOTKEY_FIXED = new HotkeySpec { Mods = ModMask.Ctrl | ModMask.Shift, Key = Keys.D7 };
         private string _saveButtonDefaultText;
         private System.Windows.Forms.Timer _savedResetTimer;
-        private System.Windows.Forms.Timer _appearanceWarmupTimer;
         private SynchronizationContext _ui;
         private Action _commonCultureChangedHandler;
+        private PropertyChangedEventHandler _dirtySettingsHandler;
+        private volatile bool _preferencesClosed;
+        private Bitmap _settingsAppImage;
+        private Icon _settingsWindowIcon;
         // =========================================================
         // ==================== Constructor ========================
         // =========================================================
         private sealed class LangItem
         {
-            public string Text { get; set; }     // 表示用 "日本語 (ja) ✓"
-            public string Culture { get; set; }  // "ja"
-            public string ExtId { get; set; }    // "lang_ja"（英語は null）
-            public bool Installed { get; set; }
+            public string Text { get; set; }
+            public string Culture { get; set; }
             public override string ToString() => Text;
         }
-        // WS_EX_COMPOSITED はタブ切り替え時の全ウィンドウ再描画を誘発しやすく、`r`n        // Appearance タブのようなコントロール数が多い画面では体感フリーズの原因になる。`r`n        protected override CreateParams CreateParams`r`n        {`r`n            get`r`n            {`r`n                return base.CreateParams;`r`n            }`r`n        }`r`n
         public PrefForm()
         {
             _initStartupToggle = true;
             _initLang = true;
 
+            ThemeColors.Refresh();
             InitializeComponent();
+            ConfigurePreferenceHotkeyPickers();
+            InitializePortableUpdateChannel();
             _ui = SynchronizationContext.Current;
             _loadingUi = true;
 
@@ -90,12 +92,11 @@ namespace Kiritori
                 });
 #endif
 
-            PopulatePresetCombos();
             WireUpDataBindings();
 
             SanitizeNumericSettings();
             var S = Properties.Settings.Default;
-            BindIntNumeric(textBoxHistory, S, nameof(S.HistoryLimit), 0, 100, 20);
+            ConfigureHistoryLimitDraft();
             // Appearance controls are lazy-loaded; BindIntNumeric for them is called in BuildAppearanceTab()
 
             SelectPresetComboFromSettings();
@@ -125,14 +126,17 @@ namespace Kiritori
 
             // Language コンボの初期化と保存値の復元（SelectedIndexChanged が走ってもガードできるように）
             InitLanguageCombo();
+            InitThemeCombo();
             EnsureCapturePostActionUi();
             RestoreCapturePostActionPresetSelection();
 
             _loadingUi = false;
-            HookRuntimeEvents();
             WireAdvancedDirtyEvents();
             InitLogTab();
-            this.Shown += (_, __) => ScheduleAppearanceWarmup();
+            foreach (var page in new[] { tabGeneral, tabCapture, tabShortcuts, tabUpdates, tabLogs })
+                StyleSettingsPage(page);
+            ApplyPreferencesTheme();
+            SubscribeThemeChanges();
         }
         private MainApplication ResolveMain()
         {
@@ -143,30 +147,6 @@ namespace Kiritori
             _mainApp = f as MainApplication;
             return _mainApp;
         }
-
-        private void ScheduleAppearanceWarmup()
-        {
-            if (IsDisposed || _appearanceBuilt) return;
-            if (_appearanceWarmupTimer != null) return;
-
-            _appearanceWarmupTimer = new System.Windows.Forms.Timer { Interval = 250 };
-            _appearanceWarmupTimer.Tick += (_, __) =>
-            {
-                _appearanceWarmupTimer.Stop();
-                _appearanceWarmupTimer.Dispose();
-                _appearanceWarmupTimer = null;
-
-                if (IsDisposed || _appearanceBuilt) return;
-                BeginInvoke((Action)(() =>
-                {
-                    if (IsDisposed || _appearanceBuilt) return;
-                    _appearanceBuilt = true;
-                    BuildAppearanceTab();
-                }));
-            };
-            _appearanceWarmupTimer.Start();
-        }
-
 
         // =========================================================
         // ===================== Public API ========================
@@ -213,61 +193,67 @@ namespace Kiritori
         // =========================================================
         private async void PrefForm_LoadAsync(object sender, EventArgs e)
         {
+            await InitializePreferencesAsync(ReadStartupStateAsync);
+        }
+
+        private static async Task<bool> ReadStartupStateAsync()
+        {
+            await StartupChangeGate.WaitAsync();
             try
             {
-                if (PackagedHelper.IsPackaged())
-                {
-                    bool enabled = false;
-                    try { enabled = await StartupManager.IsEnabledAsync(); }
-                    catch { /* 失敗時は false のまま */ }
-
-                    chkRunAtStartup.Checked = enabled;
-                    chkRunAtStartup.Enabled = true;
-
-                    // toolTip1.SetToolTip(labelStartupInfo, "Managed by Windows Settings > Apps > Startup");
-                    // labelStartupInfo.Text = "Startup is managed by Windows.";
-                }
-                else
-                {
-                    // 非パッケージ：ショートカット有無で判定
-                    string startupDir = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-                    string shortcutPath = Path.Combine(startupDir, Application.ProductName + ".lnk");
-
-                    chkRunAtStartup.Checked = File.Exists(shortcutPath);
-                    chkRunAtStartup.Enabled = true;
-
-                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                    string displayDir = startupDir.Replace(appData, "%APPDATA%");
-                    // labelStartupInfo.Text = "Shortcut: " + Path.Combine(displayDir, Application.ProductName + ".lnk");
-                    // toolTip1.SetToolTip(labelStartupInfo, shortcutPath);
-                }
-
-                // Info タブのバージョン表示
-                UpdateVersionLabel();
+                return PackagedHelper.IsPackaged()
+                    ? await StartupManager.IsEnabledAsync()
+                    : StartupManager.IsEnabled();
             }
-            finally
+            finally { StartupChangeGate.Release(); }
+        }
+
+        // Initialize dirty tracking before the first await. StartupTask can
+        // take a while in a packaged app; ordinary settings remain editable
+        // during that query and must not become the new saved baseline.
+        private async Task InitializePreferencesAsync(Func<Task<bool>> readStartupState)
+        {
+            if (_preferencesClosed || IsDisposed || Disposing) return;
+            if (_dirtySettingsHandler == null)
             {
-                _initStartupToggle = false;
-                chkRunAtStartup.CheckedChanged += ChkRunAtStartup_CheckedChanged;
-
-                // 初期化がすべて終わってから基準を撮る
-                using (SuppressDirtyScope())
+                _baselineMap = SettingsDirtyTracker.BuildSettingsSnapshotMap();
+                _baselineHash = SettingsDirtyTracker.ComputeSettingsHash(_baselineMap);
+                _dirtySettingsHandler = (_, __) =>
                 {
-                    _baselineHash = SettingsDirtyTracker.ComputeSettingsHash();
-                    _baselineMap = SettingsDirtyTracker.BuildSettingsSnapshotMap();
-                    _isDirty = false;
-                    UpdateDirtyUI();
-                }
-                // ここで初めて購読する（以後の変更だけ拾う）
-                Properties.Settings.Default.PropertyChanged += (_, __) =>
-                {
-                    if (_suppressDirty > 0) return;
-                    var now = SettingsDirtyTracker.ComputeSettingsHash();
-                    _isDirty = (now != _baselineHash);
-                    UpdateDirtyUI();
+                    if (_preferencesClosed || _suppressDirty > 0 || IsDisposed || Disposing) return;
+                    if (IsHandleCreated && InvokeRequired)
+                    {
+                        try { BeginInvoke((Action)RefreshDirtyState); }
+                        catch (InvalidOperationException) { }
+                        return;
+                    }
+                    if (IsHandleCreated) RefreshDirtyState();
                 };
-                EnsureSavedUiInitialized();
+                Properties.Settings.Default.PropertyChanged += _dirtySettingsHandler;
             }
+            RefreshDirtyState();
+
+            // Only the startup control is unavailable until the OS query
+            // resolves. Keep all other preference controls responsive.
+            chkRunAtStartup.Enabled = false;
+            bool enabled = false;
+            try { enabled = await readStartupState(); }
+            catch (Exception ex)
+            {
+                Log.Debug("Could not read startup status: " + ex.Message, "StartupToggle");
+            }
+
+            // FormClosed/Dispose may have run while awaiting the OS. Never
+            // touch a dead control or re-attach a global event afterwards.
+            if (_preferencesClosed || IsDisposed || Disposing) return;
+            _startupActualState = enabled;
+            chkRunAtStartup.Checked = enabled;
+            chkRunAtStartup.Enabled = true;
+            _initStartupToggle = false;
+            chkRunAtStartup.CheckedChanged -= ChkRunAtStartup_CheckedChanged;
+            chkRunAtStartup.CheckedChanged += ChkRunAtStartup_CheckedChanged;
+            UpdateVersionLabel();
+            RefreshDirtyState();
         }
         private bool EnsureSavedUiInitialized()
         {
@@ -335,24 +321,99 @@ namespace Kiritori
             UpdateDirtyUI();
         }
 
-        protected override void OnFormClosed(FormClosedEventArgs e)
+        private void RefreshDirtyState()
         {
+            if (_preferencesClosed || _suppressDirty > 0 || string.IsNullOrEmpty(_baselineHash) || IsDisposed || Disposing) return;
+            _isDirty = SettingsDirtyTracker.ComputeSettingsHash() != _baselineHash || HasAdvancedDraftChanges() || HasWindowShortcutDraftChanges() || HasGlobalHotkeyDraftChanges() || HasHistoryLimitDraftChanges();
+            UpdateDirtyUI();
+        }
+
+        // Some existing controls intentionally persist immediately. Commit just
+        // those keys, never an unrelated unsaved setting from another page.
+        private bool PersistSettingsOnly(params string[] keys)
+        {
+            var settings = Properties.Settings.Default;
+            try
+            {
+                foreach (var group in keys.Distinct().Select(key => settings.Properties[key]).GroupBy(p => p.Provider))
+                {
+                    var values = new SettingsPropertyValueCollection();
+                    foreach (var property in group)
+                        values.Add(new SettingsPropertyValue(property) { PropertyValue = settings[property.Name], IsDirty = true });
+                    group.Key.SetPropertyValues(settings.Context, values);
+                    var current = SettingsDirtyTracker.BuildSettingsSnapshotMap();
+                    foreach (var property in group)
+                    {
+                        if (settings.PropertyValues[property.Name] != null)
+                            settings.PropertyValues[property.Name].IsDirty = false;
+                        if (_baselineMap.ContainsKey(property.Name) && current.TryGetValue(property.Name, out var value))
+                            _baselineMap[property.Name] = value;
+                    }
+                    if (!string.IsNullOrEmpty(_baselineHash))
+                        _baselineHash = SettingsDirtyTracker.ComputeSettingsHash(_baselineMap);
+                }
+                if (keys.Contains(nameof(Properties.Settings.Default.HistoryLimit)))
+                {
+                    SyncHistoryLimitDraft();
+                    ResolveMain()?.ApplyCommittedHistoryLimit();
+                }
+                RefreshDirtyState();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Could not save preference: " + ex.Message, "Settings");
+                RefreshDirtyState(); // leave it as an ordinary unsaved edit
+                return false;
+            }
+        }
+
+        private void DisposePreferencesSubscriptions()
+        {
+            _preferencesClosed = true;
+            CompleteLanguageChange(restoreUi: false);
+            UnsubscribeThemeChanges();
+            if (chkRunAtStartup != null) chkRunAtStartup.CheckedChanged -= ChkRunAtStartup_CheckedChanged;
+            if (_dirtySettingsHandler != null)
+            {
+                Properties.Settings.Default.PropertyChanged -= _dirtySettingsHandler;
+                _dirtySettingsHandler = null;
+            }
             if (_commonCultureChangedHandler != null)
             {
-                try { SR.CultureChanged -= _commonCultureChangedHandler; } catch { }
+                SR.CultureChanged -= _commonCultureChangedHandler;
                 _commonCultureChangedHandler = null;
             }
-            if (_appearanceWarmupTimer != null)
+            if (_savedResetTimer != null)
             {
-                _appearanceWarmupTimer.Stop();
-                _appearanceWarmupTimer.Dispose();
-                _appearanceWarmupTimer = null;
+                _savedResetTimer.Stop();
+                _savedResetTimer.Dispose();
+                _savedResetTimer = null;
             }
-            if (this.Icon != null)
+            DisposeTabPreparation();
+        }
+
+        private void DisposeSettingsIcons()
+        {
+            _darkAppImage?.Dispose();
+            _darkAppImage = null;
+            if (_settingsAppImage != null)
             {
-                this.Icon.Dispose();
-                this.Icon = null;
+                if (picAppIcon != null && !picAppIcon.IsDisposed) picAppIcon.Image = null;
+                _settingsAppImage.Dispose();
+                _settingsAppImage = null;
             }
+            if (_settingsWindowIcon != null)
+            {
+                Icon = null;
+                _settingsWindowIcon.Dispose();
+                _settingsWindowIcon = null;
+            }
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            DisposePreferencesSubscriptions();
             base.OnFormClosed(e);
         }
 
@@ -361,106 +422,122 @@ namespace Kiritori
         // =========================================================
         private bool _handlingStartupToggle = false;
 
+        private bool CanUpdateStartupUi => !_preferencesClosed && !IsDisposed && !Disposing;
+
         private async void ChkRunAtStartup_CheckedChanged(object sender, EventArgs e)
         {
-            Log.Debug($"fired: init={_initStartupToggle}, handling={_handlingStartupToggle}, want={chkRunAtStartup.Checked}", "StartupToggle");
-            if (_initStartupToggle || _handlingStartupToggle) return;
+            if (!CanUpdateStartupUi || _initStartupToggle || _handlingStartupToggle) return;
+            await ApplyStartupToggleAsync(chkRunAtStartup.Checked, ChangeStartupStateAsync);
+        }
+
+        // The checkbox represents the observed OS state. Do not optimistically
+        // mutate Settings before Windows accepts the request.
+        private async Task ApplyStartupToggleAsync(bool want, Func<bool, Task<bool>> changeState)
+        {
+            if (!CanUpdateStartupUi || _initStartupToggle || _handlingStartupToggle) return;
             _handlingStartupToggle = true;
-
-            var before = Properties.Settings.Default.RunAtStartup;
-            var want   = chkRunAtStartup.Checked;
-
             chkRunAtStartup.Enabled = false;
-            var oldCursor = Cursor.Current;
-            Cursor.Current = Cursors.WaitCursor;
-
+            UseWaitCursor = true;
+            bool gateHeld = false;
             try
             {
-                bool ok = false;
+                await StartupChangeGate.WaitAsync();
+                gateHeld = true;
+                if (!CanUpdateStartupUi) return; // closed before an operation started
+                bool actual = await changeState(want);
+                _startupActualState = actual;
 
-                if (PackagedHelper.IsPackaged())
+                if (actual == want)
                 {
-                    // --- MSIX: StartupTask の状態を見て分岐 ---
-                    var task = await StartupTask.GetAsync("KiritoriStartup"); // TaskIdと一致させること
-                    Log.Debug($"StartupTask pre: {task.State}", "StartupToggle");
-
-                    if (want)
+                    // Startup is an immediate OS operation, not an ordinary
+                    // Save/discard draft. Commit just its confirmed setting.
+                    var settings = Properties.Settings.Default;
+                    settings.RunAtStartup = actual;
+                    var owner = CanUpdateStartupUi ? this : InstanceIfOpen;
+                    if (owner != null && owner.CanUpdateStartupUi)
                     {
-                        switch (task.State)
+                        if (!owner.PersistSettingsOnly(nameof(settings.RunAtStartup)))
+                            throw new InvalidOperationException("Could not save the startup setting.");
+                    }
+                    else
+                    {
+                        // The user can close the old form while Windows handles
+                        // consent. Save the confirmed setting without accessing
+                        // dead controls, or persisting any other settings draft.
+                        var property = settings.Properties[nameof(settings.RunAtStartup)];
+                        var values = new SettingsPropertyValueCollection
                         {
-                            case StartupTaskState.Disabled:
-                            {
-                                var ns = await task.RequestEnableAsync();   // Windowsの確認ダイアログが出る
-                                Log.Debug($"Enable requested -> {ns}", "StartupToggle");
-                                ok = (ns == StartupTaskState.Enabled);
-                                break;
-                            }
-                            case StartupTaskState.DisabledByUser:
-                            {
-                                // アプリからは有効化不可。設定を開いてもらう。
-                                Cursor.Current = oldCursor; // メッセージ出すので一旦戻す
-                                MessageBox.Show(this,
-                                    SR.T("Text.StartupDisabledByUserGuide", "Windows の設定でオフにされています。設定を開くので、Kiritori をオンにしてください。"),
-                                    "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                                OpenSettingsStartupApps();
-                                ok = false;   // UIはロールバック
-                                break;
-                            }
-                            case StartupTaskState.Enabled:
-                                ok = true;    // すでに有効
-                                break;
-                            case StartupTaskState.DisabledByPolicy:
-                                ok = false;   // ポリシーで禁止
-                                break;
-                        }
-                    }
-                    else
-                    {
-                        // オフにするのはアプリから可能
-                        task.Disable();
-                        var cur = await StartupTask.GetAsync(task.TaskId);
-                        ok = (cur.State != StartupTaskState.Enabled);
-                    }
-                }
-                else
-                {
-                    // --- 非MSIX: .lnk 方式（STAで作成/削除） ---
-                    await RunStaAsync(() => StartupManager.SetEnabled(want));
-                    ok = StartupManager.IsEnabled() == want;
-                }
-
-                using (SuppressDirtyScope())
-                {
-                    if (ok)
-                    {
-                        Properties.Settings.Default.RunAtStartup = want;
-                    }
-                    else
-                    {
-                        // 実状態へロールバック
-                        _initStartupToggle = true;
-                        chkRunAtStartup.Checked = before;
-                        _initStartupToggle = false;
+                            new SettingsPropertyValue(property) { PropertyValue = actual, IsDirty = true }
+                        };
+                        property.Provider.SetPropertyValues(settings.Context, values);
+                        if (settings.PropertyValues[property.Name] != null)
+                            settings.PropertyValues[property.Name].IsDirty = false;
                     }
                 }
             }
             catch (Exception ex)
             {
-                _initStartupToggle = true;
-                chkRunAtStartup.Checked = before;
-                _initStartupToggle = false;
-
-                MessageBox.Show(this, SR.F("Text.UnableSetStartup", ex.Message),
-                    "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Log.Warn("Could not set startup state: " + ex.Message, "StartupToggle");
+                if (CanUpdateStartupUi)
+                    MessageBox.Show(this, SR.F("Text.UnableSetStartup", ex.Message),
+                        "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             finally
             {
-                Cursor.Current = oldCursor;
-                chkRunAtStartup.Enabled = true;
+                if (gateHeld) StartupChangeGate.Release();
                 _handlingStartupToggle = false;
+                if (CanUpdateStartupUi)
+                {
+                    _initStartupToggle = true;
+                    try { chkRunAtStartup.Checked = _startupActualState; }
+                    finally { _initStartupToggle = false; }
+                    chkRunAtStartup.Enabled = true;
+                    UseWaitCursor = false;
+                    RefreshDirtyState();
+                }
             }
         }
 
+        private async Task<bool> ChangeStartupStateAsync(bool want)
+        {
+            if (!PackagedHelper.IsPackaged())
+            {
+                await RunStaAsync(() => StartupManager.SetEnabled(want));
+                return StartupManager.IsEnabled();
+            }
+
+            var task = await StartupTask.GetAsync("KiritoriStartup");
+            Log.Debug("StartupTask pre: " + task.State, "StartupToggle");
+            if (want)
+            {
+                if (task.State == StartupTaskState.Disabled)
+                {
+                    if (!CanUpdateStartupUi) return false;
+                    var state = await task.RequestEnableAsync();
+                    return state == StartupTaskState.Enabled || state == StartupTaskState.EnabledByPolicy;
+                }
+                if (task.State == StartupTaskState.DisabledByUser)
+                {
+                    if (CanUpdateStartupUi)
+                    {
+                        UseWaitCursor = false;
+                        MessageBox.Show(this, SR.T("Text.StartupDisabledByUserGuide",
+                            "Startup was disabled in Windows settings. Enable Kiritori in Startup apps."),
+                            "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        if (CanUpdateStartupUi) OpenSettingsStartupApps();
+                    }
+                    return false;
+                }
+                return task.State == StartupTaskState.Enabled || task.State == StartupTaskState.EnabledByPolicy;
+            }
+
+            if (task.State == StartupTaskState.EnabledByPolicy) return true;
+            if (!CanUpdateStartupUi)
+                return task.State == StartupTaskState.Enabled;
+            task.Disable();
+            var current = await StartupTask.GetAsync(task.TaskId);
+            return current.State == StartupTaskState.Enabled || current.State == StartupTaskState.EnabledByPolicy;
+        }
 
         private void btnSaveSettings_Click(object sender, EventArgs e)
         {
@@ -472,34 +549,128 @@ namespace Kiritori
             // this.Close();
         }
 
-        private void SaveSettingsAndUpdateBaseline()
+        // The numeric control itself is the draft. A background feature can
+        // save ordinary Settings.Default without persisting a dangerous limit
+        // reduction the user has not approved via Save.
+        private bool _historyLimitEdited, _syncingHistoryLimitDraft;
+
+        private void ConfigureHistoryLimitDraft()
         {
-            // Commit the active cell so its bound RawValue is included in the save.
-            if (_gridSettings != null && !_gridSettings.EndEdit())
+            textBoxHistory.DataBindings.Clear();
+            textBoxHistory.Minimum = 0;
+            SyncHistoryLimitDraft();
+            textBoxHistory.ValueChanged += (s, e) =>
+            {
+                if (_loadingUi || _syncingHistoryLimitDraft) return;
+                _historyLimitEdited = true;
+                RefreshDirtyState();
+            };
+        }
+
+        private void SyncHistoryLimitDraft()
+        {
+            if (textBoxHistory == null) return;
+            _syncingHistoryLimitDraft = true;
+            try
+            {
+                int value = Math.Max(0, Properties.Settings.Default.HistoryLimit);
+                // Legacy limits above 100 remain visible without silently
+                // reducing/persisting them merely by opening Preferences.
+                textBoxHistory.Maximum = Math.Max(100, value);
+                textBoxHistory.Value = value;
+                _historyLimitEdited = false;
+            }
+            finally { _syncingHistoryLimitDraft = false; }
+        }
+
+        private bool HasHistoryLimitDraftChanges() => textBoxHistory != null && _historyLimitEdited &&
+            (Decimal.ToInt32(textBoxHistory.Value) != Properties.Settings.Default.HistoryLimit ||
+                (ResolveMain()?.HasProtectedHistory ?? false));
+
+        private void SaveWithHistoryLimitDraft(bool changeLimit)
+        {
+            var settings = Properties.Settings.Default;
+            int previous = settings.HistoryLimit;
+            try
+            {
+                if (changeLimit) settings.HistoryLimit = Decimal.ToInt32(textBoxHistory.Value);
+                SaveWithAdvancedDrafts();
+            }
+            catch
+            {
+                if (changeLimit) settings.HistoryLimit = previous;
+                throw;
+            }
+        }
+
+        // Testable confirmation loop; a capture may arrive while a modal
+        // confirmation is open. Reconfirm if the affected count increases.
+        private bool ConfirmHistoryLimitReduction(MainApplication main, int limit, Func<int, int, bool> confirm)
+        {
+            int count = main.GetHistoryTrimCount(limit);
+            while (count > 0)
+            {
+                if (!confirm(count, limit)) return false;
+                int current = main.GetHistoryTrimCount(limit);
+                if (current < 0) return false;
+                if (current <= count) return true;
+                count = current;
+            }
+            return count == 0;
+        }
+
+        private bool SaveSettingsAndUpdateBaseline() => SaveSettingsAndUpdateBaselineCore((count, limit) =>
+            MessageBox.Show(this, SR.F("History.Retention.Confirm",
+                "With a limit of {1}, {0} older history entries will be removed. App-owned saved images will also be deleted. Continue?",
+                count, limit), SR.T("History.Retention.Title"),
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes);
+
+        private bool SaveSettingsAndUpdateBaselineCore(Func<int, int, bool> confirmTrim)
+        {
+            if (!CommitAdvancedCell())
                 throw new InvalidOperationException("The current Advanced setting could not be committed.");
 
-            ApplyAdvancedEditsToSettings();
-            Properties.Settings.Default.Save();
+            bool changeLimit = HasHistoryLimitDraftChanges();
+            var main = changeLimit ? ResolveMain() : null;
+            if (changeLimit && main != null)
+            {
+                int next = Decimal.ToInt32(textBoxHistory.Value);
+                if (main.GetHistoryTrimCount(next) < 0)
+                {
+                    MessageBox.Show(this, SR.T("History.Retention.LoadFailed"), SR.T("History.Retention.Title"),
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
+                }
+                if (!ConfirmHistoryLimitReduction(main, next, confirmTrim))
+                    return false;
+            }
+
+            SaveWithHistoryLimitDraft(changeLimit);
+            if (changeLimit)
+            {
+                main?.ApplyConfirmedHistoryLimit();
+                SyncHistoryLimitDraft();
+            }
             UpdateAdvancedOriginalValues();
             _baselineHash = SettingsDirtyTracker.ComputeSettingsHash();
             _baselineMap = SettingsDirtyTracker.BuildSettingsSnapshotMap();
             _isDirty = false;
             _gridSettings?.Invalidate();
             UpdateDirtyUI();
+            return true;
         }
 
         private bool TrySaveSettingsAndUpdateBaseline()
         {
             try
             {
-                SaveSettingsAndUpdateBaseline();
-                return true;
+                return SaveSettingsAndUpdateBaseline();
             }
             catch (Exception ex)
             {
                 Log.Error("Failed to save settings", "PrefForm", ex);
                 MessageBox.Show(this,
-                    "Your settings could not be saved. The window will stay open so you can try again.",
+                    ex is ShortcutSaveException ? ex.Message : "Your settings could not be saved. The window will stay open so you can try again.",
                     "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return false;
             }
@@ -592,9 +763,8 @@ namespace Kiritori
                 OpenStartupFolderOrSelectLink();
         }
 
-        private void linkLabel1_LinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
+        private void linkLabel1_Click(object sender, EventArgs e)
         {
-            labelLinkWebsite.LinkVisited = true;
             try
             {
                 Process.Start(new ProcessStartInfo
@@ -618,156 +788,350 @@ namespace Kiritori
             }
         }
 
+        private string _pendingLanguageCulture;
+        private System.Windows.Forms.Timer _languageChangeTimer;
+        private LanguageBusyOverlay _languageLoadingOverlay;
+        private readonly Stopwatch _languageLoadingClock = new Stopwatch();
+        private bool _languageWorkFinished;
+        private const int LanguagePaintLeadMs = 165;
+        private const int LanguageMinimumVisibleMs = 330;
+
+        // A regular UI control, not an additional window or worker. Painting
+        // never pumps input; animation stops and is disposed with the overlay.
+        private sealed class LanguageBusyOverlay : Control
+        {
+            private readonly Stopwatch _clock;
+            private const uint SPI_GETCLIENTAREAANIMATION = 0x1042;
+            [System.Runtime.InteropServices.DllImport("user32.dll")]
+            private static extern bool SystemParametersInfo(uint action, uint param,
+                [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] out bool value, uint flags);
+            internal bool AnimationEnabled { get; }
+
+            internal LanguageBusyOverlay(Stopwatch clock, string message)
+            {
+                _clock = clock;
+                // Read the OS accessibility preference; do not change it.
+                AnimationEnabled = SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, out bool enabled, 0) && enabled;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                    ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                Name = "LanguageLoadingOverlay";
+                Text = message;
+                AccessibleName = message;
+                AccessibleRole = AccessibleRole.ProgressBar;
+                TabStop = false;
+                Cursor = Cursors.WaitCursor;
+                BackColor = SettingsPalette.Canvas;
+                ForeColor = SettingsPalette.Text;
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                float scale = DeviceDpi / 96f;
+                int diameter = Math.Max(20, (int)Math.Round(26 * scale));
+                int gap = (int)Math.Round(12 * scale);
+                int textHeight = TextRenderer.MeasureText(e.Graphics, Text, Font).Height;
+                if (!AnimationEnabled)
+                {
+                    TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    base.OnPaint(e);
+                    return;
+                }
+                int y = Math.Max(0, (Height - diameter - gap - textHeight) / 2);
+                var ring = new RectangleF((Width - diameter) / 2f, y, diameter, diameter);
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using (var track = new Pen(SettingsPalette.Border, Math.Max(2f, 2.5f * scale)))
+                using (var arc = new Pen(SettingsPalette.Accent, Math.Max(2f, 2.5f * scale)))
+                {
+                    arc.StartCap = arc.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                    e.Graphics.DrawEllipse(track, ring);
+                    e.Graphics.DrawArc(arc, ring, (_clock.ElapsedMilliseconds % 800) * 360f / 800f - 90f, 105f);
+                }
+                TextRenderer.DrawText(e.Graphics, Text, Font,
+                    new Rectangle(0, y + diameter + gap, Width, textHeight), ForeColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                base.OnPaint(e);
+            }
+        }
+        private bool _languageLoadingPainted;
+        private bool _languageShellWasEnabled;
+        private bool _languageChanging => _pendingLanguageCulture != null;
+
         private void cmbLanguage_SelectedIndexChanged(object sender, EventArgs e)
         {
-            Log.Debug($"Language combobox changed: init={_initLang}", "PrefForm");
-            if (_initLang) return;
-            var li = cmbLanguage.SelectedItem as LangItem;
-            if (li == null) return;
+            if (_loadingUi || _initLang || _languageChanging || !(cmbLanguage.SelectedItem is LangItem item)) return;
 
-            // ja サテライト DLL（内蔵/外出し問わず）が見つかるなら拡張機能チェックはスキップ
-            var hasDll = HasUiSatellite(li.Culture);
+            var settings = Properties.Settings.Default;
+            if (string.Equals(settings.UICulture, item.Culture, StringComparison.OrdinalIgnoreCase)) return;
 
-            // ここで DLL が無い時だけ拡張機能を確認・導入
-            if (!hasDll && !li.Installed && !string.IsNullOrEmpty(li.ExtId))
-            {
-                try
-                {
-                    if (!ExtensionsAuto.TryEnsure(li.ExtId, this, prompt: true, throwOnDecline: true))
-                    {
-                        InitLanguageCombo(); // 失敗 → リスト再構成＆元へ
-                        return;
-                    }
-                    li.Installed = true;
-                }
-                catch (OperationCanceledException)
-                {
-                    // ユーザーが拒否 → 選択を元に戻す
-                    _initLang = true;
-                    var saved = Properties.Settings.Default.UICulture;
-                    if (string.IsNullOrWhiteSpace(saved))
-                        saved = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
-                    for (int i = 0; i < cmbLanguage.Items.Count; i++)
-                    {
-                        var it = (LangItem)cmbLanguage.Items[i];
-                        if (it.Culture.Equals(saved, StringComparison.OrdinalIgnoreCase))
-                        { cmbLanguage.SelectedIndex = i; break; }
-                    }
-                    _initLang = false;
-                    return;
-                }
-            }
-
-            // 保存＆適用は従来通り
-            Properties.Settings.Default.UICulture = li.Culture;
-            try { Properties.Settings.Default.Save(); } catch { }
-            TryApplyUiCulture(li.Culture);
-
-            // 表示の ✓ 更新
-            InitLanguageCombo();
-        }
-
-
-        private static void TryApplyUiCulture(string culture)
-        {
+            _pendingLanguageCulture = item.Culture;
+            _languageLoadingPainted = false;
+            _languageWorkFinished = false;
+            _languageLoadingClock.Reset();
+            _languageShellWasEnabled = _sidebarShell?.Enabled ?? false;
             try
             {
-                var ci = new CultureInfo(culture);
-                Thread.CurrentThread.CurrentUICulture = ci;
-                // 既存のローカライズヘルパーがあれば
-                try { Kiritori.Helpers.SR.SetCulture(ci.Name); } catch { }
+                // Close the native dropdown before painting an opaque cover.
+                // Explicit bounds avoid fill-dock ordering with the sidebar shell.
+                cmbLanguage.DroppedDown = false;
+                if (_sidebarShell != null) _sidebarShell.Enabled = false;
+                _tabPreparationTimer?.Stop();
+                _languageLoadingOverlay = new LanguageBusyOverlay(_languageLoadingClock,
+                    SR.T("Settings.Loading", "Loading..."))
+                {
+                    Bounds = ClientRectangle,
+                    Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+                };
+                UiFont.Bind(_languageLoadingOverlay, 10f);
+                _languageLoadingOverlay.Paint += LanguageLoadingOverlayPaint;
+                Controls.Add(_languageLoadingOverlay);
+                _languageLoadingOverlay.BringToFront();
+                _languageLoadingOverlay.Update();
+                if (!_languageLoadingClock.IsRunning) _languageLoadingClock.Start();
+                _languageChangeTimer = new System.Windows.Forms.Timer { Interval = 33 };
+                _languageChangeTimer.Tick += LanguageChangeTick;
+                _languageChangeTimer.Start();
             }
-            catch { /* ignore */ }
+            catch (Exception ex)
+            {
+                Log.Warn("Could not present language change: " + ex.Message, "Localization");
+                CompleteLanguageChange(restoreUi: true);
+                InitLanguageCombo();
+            }
         }
 
-
-        private void SaveHotkeyFromPicker(CaptureMode mode, HotkeyPicker picker)
+        private void LanguageLoadingOverlayPaint(object sender, PaintEventArgs e)
         {
-            Log.Debug($"SaveHotkeyFromPicker(mode={mode})", "PrefForm");
-            if (picker == null) { Log.Debug("picker is null", "PrefForm"); return; }
-            if (picker.Value == null) { Log.Debug("picker.Value is null", "PrefForm"); return; }
+            if (!_languageLoadingPainted) _languageLoadingClock.Restart();
+            _languageLoadingPainted = true;
+        }
 
-            var pickedText = HotkeyUtil.ToText(picker.Value) ?? "";
-            Log.Debug($"picked: '{pickedText}' (Mods={picker.Value.Mods}, Key={picker.Value.Key})", "PrefForm");
-
-            // 現在値
-            var currentCap = Properties.Settings.Default.HotkeyCapture ?? "";
-            var currentOcr = Properties.Settings.Default.HotkeyOcr ?? "";
-            var currentLive = Properties.Settings.Default.HotkeyLive ?? "";
-            Log.Debug($"before: Cap='{currentCap}', Ocr='{currentOcr}', Live='{currentLive}'", "PrefForm");
-
-            // 比較は大文字小文字を無視
-            Func<string, string, bool> same = (a, b) =>
-                string.Equals(a ?? "", b ?? "", StringComparison.OrdinalIgnoreCase);
-
-            // それぞれのデフォルト（重複時にUIへ戻すキー）
-
-            // 重複チェック＆保存
-            if (mode == CaptureMode.image)
+        private void LanguageChangeTick(object sender, EventArgs e)
+        {
+            if (_preferencesClosed || IsDisposed || Disposing)
             {
-                if (same(pickedText, currentOcr) || same(pickedText, currentLive))
-                {
-                    MessageBox.Show(this,
-                        SR.T("Prefs.Hotkey.DuplicateCapture", "Duplicate with another hotkey."),
-                        "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    ((HotkeyPicker)this.textBoxKiritori)?.SetFromText(currentCap, DEF_HOTKEY_CAP);
-                    return;
-                }
-                Properties.Settings.Default.HotkeyCapture = pickedText;
+                CompleteLanguageChange(restoreUi: false);
+                return;
             }
-            else if (mode == CaptureMode.ocr)
+            if (_languageWorkFinished)
             {
-                if (same(pickedText, currentCap) || same(pickedText, currentLive))
-                {
-                    MessageBox.Show(this,
-                        SR.T("Prefs.Hotkey.DuplicateOCR", "Duplicate with another hotkey."),
-                        "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    ((HotkeyPicker)this.textBoxHotkeyCaptureOCR)?.SetFromText(currentOcr, DEF_HOTKEY_OCR);
-                    return;
-                }
-                Properties.Settings.Default.HotkeyOcr = pickedText;
+                if (!Visible || _languageLoadingClock.ElapsedMilliseconds >= LanguageMinimumVisibleMs)
+                    CompleteLanguageChange(restoreUi: true);
+                else if (_languageLoadingOverlay?.AnimationEnabled == true) _languageLoadingOverlay.Invalidate();
+                return;
             }
-            else if (mode == CaptureMode.live)
+            if (Visible && _languageLoadingClock.ElapsedMilliseconds < LanguagePaintLeadMs)
             {
-                if (same(pickedText, currentCap) || same(pickedText, currentOcr))
-                {
-                    MessageBox.Show(this,
-                        SR.T("Prefs.Hotkey.DuplicateLive", "Duplicate with another hotkey."),
-                        "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    ((HotkeyPicker)this.textBoxHotkeyLivePreview)?.SetFromText(currentLive, DEF_HOTKEY_LIVE);
-                    return;
-                }
-                Properties.Settings.Default.HotkeyLive = pickedText;
+                if (_languageLoadingOverlay?.AnimationEnabled == true) _languageLoadingOverlay.Invalidate();
+                return;
             }
-            else if (mode == CaptureMode.fix)
+            ApplyPendingLanguageChange(sender, e);
+        }
+
+        private void ApplyPendingLanguageChange(object sender, EventArgs e)
+        {
+            _languageChangeTimer?.Stop();
+            string culture = _pendingLanguageCulture;
+            if (culture == null || _preferencesClosed || IsDisposed || Disposing)
             {
-                if (same(pickedText, currentCap) || same(pickedText, currentOcr))
-                {
-                    MessageBox.Show(this,
-                        SR.T("Prefs.Hotkey.DuplicateLive", "Duplicate with another hotkey."),
-                        "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    ((HotkeyPicker)this.textBoxHotkeyCaptureFixed)?.SetFromText(currentLive, DEF_HOTKEY_FIXED);
-                    return;
-                }
-                Properties.Settings.Default.HotkeyCaptureFixed = pickedText;
-            }
-            else
-            {
-                // 未知モードは何もしない
-                Log.Debug("unknown mode; skipped", "PrefForm");
+                CompleteLanguageChange(restoreUi: false);
                 return;
             }
 
-            // ここで一回だけ保存
-            // Properties.Settings.Default.Save();
-            _isDirty = true;
-            UpdateDirtyUI();
-            Log.Debug($"saved: Cap='{Properties.Settings.Default.HotkeyCapture}', " +
-                $"Ocr='{Properties.Settings.Default.HotkeyOcr}', Live='{Properties.Settings.Default.HotkeyLive}'", "PrefForm");
+            bool saveFailed = false;
+            try
+            {
+                // Visible overlay must have received a paint before work.
+                // Refresh is a targeted synchronous paint, never DoEvents.
+                if (Visible && !_languageLoadingPainted) _languageLoadingOverlay?.Refresh();
+
+                // Preserve the immediate, UICulture-only save. Do not commit
+                // the other preferences/drafts the person is still editing.
+                var settings = Properties.Settings.Default;
+                try
+                {
+                    var property = settings.Properties[nameof(settings.UICulture)];
+                    var value = new SettingsPropertyValue(property) { PropertyValue = culture, IsDirty = true };
+                    var values = new SettingsPropertyValueCollection();
+                    values.Add(value);
+                    property.Provider.SetPropertyValues(settings.Context, values);
+                    settings.UICulture = culture;
+                    settings.PropertyValues[property.Name].IsDirty = false;
+                }
+                catch (Exception ex)
+                {
+                    saveFailed = true;
+                    Log.Warn("Could not save UI language: " + ex.Message, "Localization");
+                }
+                if (!saveFailed)
+                {
+                    try { SR.SetCulture(culture); }
+                    catch (Exception ex) { Log.Warn("Could not refresh localized controls: " + ex.Message, "Localization"); }
+                }
+            }
+            catch (Exception ex)
+            {
+                saveFailed = true;
+                Log.Warn("Could not complete language change: " + ex.Message, "Localization");
+            }
+            finally
+            {
+                // The current culture, including the fallback on failure,
+                // controls the displayed selection. Restore input before
+                // showing any modal error and resume lazy tab preparation.
+                try
+                {
+                    if (!_preferencesClosed && !IsDisposed && !Disposing) InitLanguageCombo();
+                }
+                catch (Exception ex) { Log.Warn("Could not restore language selector: " + ex.Message, "Localization"); }
+                finally
+                {
+                    // Keep very fast switches visible for a short, bounded
+                    // interval. Slow work is never delayed further.
+                    if (!saveFailed && Visible && !_preferencesClosed && !IsDisposed && !Disposing &&
+                        _languageLoadingClock.ElapsedMilliseconds < LanguageMinimumVisibleMs &&
+                        _languageChangeTimer != null)
+                    {
+                        _languageWorkFinished = true;
+                        _languageLoadingOverlay?.Invalidate();
+                        _languageChangeTimer.Start();
+                    }
+                    else CompleteLanguageChange(restoreUi: true);
+                }
+            }
+            if (saveFailed && !_preferencesClosed && !IsDisposed && !Disposing)
+                MessageBox.Show(this, SR.T("Language.SaveFailed"), SR.T("Text.Language"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
+
+        private void CompleteLanguageChange(bool restoreUi)
+        {
+            if (_languageChangeTimer != null)
+            {
+                _languageChangeTimer.Stop();
+                _languageChangeTimer.Tick -= LanguageChangeTick;
+                _languageChangeTimer.Dispose();
+                _languageChangeTimer = null;
+            }
+            bool active = _languageChanging;
+            bool canRestore = restoreUi && !_preferencesClosed && !IsDisposed && !Disposing;
+            try
+            {
+                if (active && canRestore && _sidebarShell != null && !_sidebarShell.IsDisposed)
+                    _sidebarShell.Enabled = _languageShellWasEnabled;
+            }
+            finally
+            {
+                var overlay = _languageLoadingOverlay;
+                _languageLoadingOverlay = null;
+                _pendingLanguageCulture = null;
+                _languageWorkFinished = false;
+                _languageLoadingClock.Stop();
+                if (overlay != null && !overlay.IsDisposed)
+                {
+                    overlay.Paint -= LanguageLoadingOverlayPaint;
+                    try { overlay.Parent?.Controls.Remove(overlay); }
+                    finally { overlay.Dispose(); }
+                }
+            }
+            if (active && canRestore)
+            {
+                if (Visible && cmbLanguage != null && cmbLanguage.CanFocus) cmbLanguage.Focus();
+                QueueTabActivation();
+            }
+        }
+
+        private static readonly CaptureMode[] PreferenceHotkeyModes =
+            { CaptureMode.image, CaptureMode.ocr, CaptureMode.live, CaptureMode.fix };
+
+        private string[] PreferenceHotkeyKeys() => new[]
+        {
+            nameof(Properties.Settings.Default.HotkeyCapture),
+            nameof(Properties.Settings.Default.HotkeyOcr),
+            nameof(Properties.Settings.Default.HotkeyLive),
+            nameof(Properties.Settings.Default.HotkeyCaptureFixed)
+        };
+
+        private HotkeySpec[] PreferenceHotkeyDefaults() =>
+            new[] { DEF_HOTKEY_CAP, DEF_HOTKEY_OCR, DEF_HOTKEY_LIVE, DEF_HOTKEY_FIXED };
+
+        private HotkeyPicker[] PreferenceHotkeyPickers() =>
+            new[] { textBoxKiritori as HotkeyPicker, textBoxHotkeyCaptureOCR as HotkeyPicker,
+                textBoxHotkeyLivePreview as HotkeyPicker, textBoxHotkeyCaptureFixed as HotkeyPicker };
+
+        private string[] _globalHotkeyDraft;
+
+        private string[] ReadPersistedPreferenceHotkeys()
+        {
+            var settings = Properties.Settings.Default;
+            var defaults = PreferenceHotkeyDefaults();
+            return PreferenceHotkeyKeys().Select((key, i) =>
+                HotkeyUtil.ToText(HotkeyUtil.ParseOrDefault(settings[key] as string, defaults[i]))).ToArray();
+        }
+
+        private string[] ReadPreferenceHotkeys() => _globalHotkeyDraft ?? ReadPersistedPreferenceHotkeys();
+
+        private bool HasGlobalHotkeyDraftChanges() => _globalHotkeyDraft != null &&
+            !_globalHotkeyDraft.SequenceEqual(ReadPersistedPreferenceHotkeys(), StringComparer.OrdinalIgnoreCase);
+
+        internal IEnumerable<Keys> PreferenceGlobalDraftKeys() =>
+            ReadPreferenceHotkeys().Select((text, i) =>
+                WindowShortcutMap.ToKeys(HotkeyUtil.ParseOrDefault(text, PreferenceHotkeyDefaults()[i])));
 
         private static bool HotkeyEq(string a, string b) =>
             string.Equals(a ?? "", b ?? "", StringComparison.OrdinalIgnoreCase);
+
+        private void ConfigurePreferenceHotkeyPickers()
+        {
+            _globalHotkeyDraft = ReadPersistedPreferenceHotkeys();
+            var pickers = PreferenceHotkeyPickers();
+            for (int i = 0; i < pickers.Length; i++)
+            {
+                int index = i;
+                if (pickers[index] != null)
+                    pickers[index].ValidateCandidate = candidate =>
+                        ValidatePreferenceHotkeyCandidate(index, candidate);
+            }
+        }
+
+        private string ValidatePreferenceHotkeyCandidate(int index, HotkeySpec candidate)
+        {
+            var current = ReadPreferenceHotkeys();
+            var picked = HotkeyUtil.ToText(candidate);
+            // Preserve existing legacy assignments until explicitly changed.
+            if (HotkeyEq(picked, ReadPersistedPreferenceHotkeys()[index]) &&
+                HotkeyEq(picked, current[index])) return null;
+            if (!GlobalHotkeyPolicy.CanAssign(candidate))
+                return SR.T("Hotkey.Capture.Reserved", "Use Ctrl or Alt with a key, or a supported function key. This key is reserved or unsupported.");
+            if (current.Where((value, i) => i != index).Any(value => HotkeyEq(value, picked)))
+                return SR.T("Hotkey.Capture.Duplicate", "This shortcut is already assigned.");
+            var keyData = WindowShortcutMap.ToKeys(candidate);
+            var map = _windowShortcutDraft ?? WindowShortcutMap.Current;
+            if (keyData == Keys.Escape || WindowShortcutMap.IsFixedAnnotationKey(keyData) ||
+                map.TryResolve(keyData, out _))
+                return SR.T("Shortcut.WindowConflictGlobal", "This shortcut is used by a capture window operation.");
+            return null;
+        }
+
+        private void SaveHotkeyFromPicker(CaptureMode mode, HotkeyPicker picker)
+        {
+            if (_loadingUi || picker?.Value == null || IsDisposed || Disposing) return;
+            int index = Array.IndexOf(PreferenceHotkeyModes, mode);
+            if (index < 0) return;
+            var current = ReadPreferenceHotkeys();
+            var picked = HotkeyUtil.ToText(picker.Value);
+            if (HotkeyEq(picked, current[index])) return;
+            var error = ValidatePreferenceHotkeyCandidate(index, picker.Value);
+            if (!string.IsNullOrEmpty(error))
+            {
+                picker.SetFromText(current[index], PreferenceHotkeyDefaults()[index]);
+                MessageBox.Show(this, error, "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            _globalHotkeyDraft[index] = picked;
+            RefreshDirtyState();
+        }
 
         private static Form GetMainForm()
         {
@@ -780,11 +1144,8 @@ namespace Kiritori
             }
             return null;
         }
-        private void ExecCaptureHotkeyToDefault()
+        private void ExecCaptureHotkey()
         {
-            ResetCaptureHotkeyToDefault();
-            RebuildShortcutsInfo();
-            UpdateDirtyUI();
 
             var host = ResolveMain();
             if (host == null || host.IsDisposed) return;
@@ -798,11 +1159,8 @@ namespace Kiritori
             }
             catch { /* ignore */ }
         }
-        private void ExecLiveHotkeyToDefault()
-        { 
-            ResetOcrHotkeyToDefault();
-            RebuildShortcutsInfo();
-            UpdateDirtyUI();
+        private void ExecLiveHotkey()
+        {
 
             var host = ResolveMain();
             if (host == null || host.IsDisposed) return;
@@ -816,11 +1174,8 @@ namespace Kiritori
             }
             catch { /* ignore */ }
         }
-        private void ExecOcrHotkeyToDefault()
-        { 
-            ResetLiveHotkeyToDefault();
-            RebuildShortcutsInfo();
-            UpdateDirtyUI();
+        private void ExecOcrHotkey()
+        {
 
             var host = ResolveMain();
             if (host == null || host.IsDisposed) return;
@@ -834,11 +1189,8 @@ namespace Kiritori
             }
             catch { /* ignore */ }
         }
-        private void ExecFixedHotkeyToDefault()
-        { 
-            ResetFixedHotkeyToDefault();
-            RebuildShortcutsInfo();
-            UpdateDirtyUI();
+        private void ExecFixedHotkey()
+        {
 
             var host = ResolveMain();
             if (host == null || host.IsDisposed) return;
@@ -856,256 +1208,66 @@ namespace Kiritori
             }
             catch { /* ignore */ }
         }
-        private void ResetCaptureHotkeyToDefault()
+        private void ResetCaptureHotkeyToDefault() => ResetPreferenceHotkey(CaptureMode.image);
+        private void ResetOcrHotkeyToDefault() => ResetPreferenceHotkey(CaptureMode.ocr);
+        private void ResetLiveHotkeyToDefault() => ResetPreferenceHotkey(CaptureMode.live);
+        private void ResetFixedHotkeyToDefault() => ResetPreferenceHotkey(CaptureMode.fix);
+
+        private void ResetPreferenceHotkey(CaptureMode mode)
         {
-            var defCapText   = HotkeyUtil.ToText(DEF_HOTKEY_CAP);
-            var defOcrText   = HotkeyUtil.ToText(DEF_HOTKEY_OCR);
-            var defLiveText  = HotkeyUtil.ToText(DEF_HOTKEY_LIVE);
-            var defFixedText = HotkeyUtil.ToText(DEF_HOTKEY_FIXED);
-
-            var curOcr   = Properties.Settings.Default.HotkeyOcr ?? "";
-            var curLive  = Properties.Settings.Default.HotkeyLive ?? "";
-            var curFixed = Properties.Settings.Default.HotkeyCaptureFixed ?? "";
-
-            // Capture 既定と衝突していたら他を既定化
-            if (HotkeyEq(defCapText, curOcr))
+            int selected = Array.IndexOf(PreferenceHotkeyModes, mode);
+            if (selected < 0) return;
+            var old = ReadPreferenceHotkeys();
+            var values = (string[])old.Clone();
+            var defaults = PreferenceHotkeyDefaults();
+            var pickers = PreferenceHotkeyPickers();
+            var pending = new Queue<int>();
+            var visited = new HashSet<int>();
+            pending.Enqueue(selected);
+            while (pending.Count > 0)
             {
-                Properties.Settings.Default.HotkeyOcr = defOcrText;
-                (this.textBoxHotkeyCaptureOCR as HotkeyPicker)?.SetFromText(defOcrText, DEF_HOTKEY_OCR);
+                int index = pending.Dequeue();
+                if (!visited.Add(index)) continue;
+                values[index] = HotkeyUtil.ToText(defaults[index]);
+                for (int other = 0; other < values.Length; other++)
+                    if (other != index && !visited.Contains(other) && HotkeyEq(values[index], values[other]))
+                        pending.Enqueue(other);
             }
-            if (HotkeyEq(defCapText, curLive))
+            var map = _windowShortcutDraft ?? WindowShortcutMap.Current;
+            foreach (int index in visited)
             {
-                Properties.Settings.Default.HotkeyLive = defLiveText;
-                (this.textBoxHotkeyLivePreview as HotkeyPicker)?.SetFromText(defLiveText, DEF_HOTKEY_LIVE);
+                if (map.TryResolve(WindowShortcutMap.ToKeys(defaults[index]), out _))
+                {
+                    MessageBox.Show(this, SR.T("Shortcut.WindowConflictGlobal", "This shortcut is used by a capture window operation."),
+                        "Kiritori", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
             }
-            if (HotkeyEq(defCapText, curFixed))
-            {
-                Properties.Settings.Default.HotkeyCaptureFixed = defFixedText;
-                (this.textBoxHotkeyCaptureFixed as HotkeyPicker)?.SetFromText(defFixedText, DEF_HOTKEY_FIXED);
-            }
-
-            Properties.Settings.Default.HotkeyCapture = defCapText;
-            (this.textBoxKiritori as HotkeyPicker)?.SetFromText(defCapText, DEF_HOTKEY_CAP);
-
-            Properties.Settings.Default.Save();
+            _globalHotkeyDraft = values;
+            foreach (int index in visited)
+                pickers[index]?.SetFromText(values[index], defaults[index]);
+            RefreshDirtyState();
         }
 
-        // ===== OCR =====
-        private void ResetOcrHotkeyToDefault()
-        {
-            var defCapText   = HotkeyUtil.ToText(DEF_HOTKEY_CAP);
-            var defOcrText   = HotkeyUtil.ToText(DEF_HOTKEY_OCR);
-            var defLiveText  = HotkeyUtil.ToText(DEF_HOTKEY_LIVE);
-            var defFixedText = HotkeyUtil.ToText(DEF_HOTKEY_FIXED);
-
-            var curCap   = Properties.Settings.Default.HotkeyCapture ?? "";
-            var curLive  = Properties.Settings.Default.HotkeyLive ?? "";
-            var curFixed = Properties.Settings.Default.HotkeyCaptureFixed ?? "";
-
-            // OCR 既定と衝突していたら他を既定化
-            if (HotkeyEq(defOcrText, curCap))
-            {
-                Properties.Settings.Default.HotkeyCapture = defCapText;
-                (this.textBoxKiritori as HotkeyPicker)?.SetFromText(defCapText, DEF_HOTKEY_CAP);
-            }
-            if (HotkeyEq(defOcrText, curLive))
-            {
-                Properties.Settings.Default.HotkeyLive = defLiveText;
-                (this.textBoxHotkeyLivePreview as HotkeyPicker)?.SetFromText(defLiveText, DEF_HOTKEY_LIVE);
-            }
-            if (HotkeyEq(defOcrText, curFixed))
-            {
-                Properties.Settings.Default.HotkeyCaptureFixed = defFixedText;
-                (this.textBoxHotkeyCaptureFixed as HotkeyPicker)?.SetFromText(defFixedText, DEF_HOTKEY_FIXED);
-            }
-
-            Properties.Settings.Default.HotkeyOcr = defOcrText;
-            (this.textBoxHotkeyCaptureOCR as HotkeyPicker)?.SetFromText(defOcrText, DEF_HOTKEY_OCR);
-
-            Properties.Settings.Default.Save();
-        }
-
-        // ===== Live =====
-        private void ResetLiveHotkeyToDefault()
-        {
-            var defCapText   = HotkeyUtil.ToText(DEF_HOTKEY_CAP);
-            var defOcrText   = HotkeyUtil.ToText(DEF_HOTKEY_OCR);
-            var defLiveText  = HotkeyUtil.ToText(DEF_HOTKEY_LIVE);
-            var defFixedText = HotkeyUtil.ToText(DEF_HOTKEY_FIXED);
-
-            var curCap   = Properties.Settings.Default.HotkeyCapture ?? "";
-            var curOcr   = Properties.Settings.Default.HotkeyOcr ?? "";
-            var curFixed = Properties.Settings.Default.HotkeyCaptureFixed ?? "";
-
-            // Live 既定と衝突していたら他を既定化
-            if (HotkeyEq(defLiveText, curCap))
-            {
-                Properties.Settings.Default.HotkeyCapture = defCapText;
-                (this.textBoxKiritori as HotkeyPicker)?.SetFromText(defCapText, DEF_HOTKEY_CAP);
-            }
-            if (HotkeyEq(defLiveText, curOcr))
-            {
-                Properties.Settings.Default.HotkeyOcr = defOcrText;
-                (this.textBoxHotkeyCaptureOCR as HotkeyPicker)?.SetFromText(defOcrText, DEF_HOTKEY_OCR);
-            }
-            if (HotkeyEq(defLiveText, curFixed))
-            {
-                Properties.Settings.Default.HotkeyCaptureFixed = defFixedText;
-                (this.textBoxHotkeyCaptureFixed as HotkeyPicker)?.SetFromText(defFixedText, DEF_HOTKEY_FIXED);
-            }
-
-            Properties.Settings.Default.HotkeyLive = defLiveText;
-            (this.textBoxHotkeyLivePreview as HotkeyPicker)?.SetFromText(defLiveText, DEF_HOTKEY_LIVE);
-
-            Properties.Settings.Default.Save();
-        }
-
-        // ===== Fixed =====
-        private void ResetFixedHotkeyToDefault()
-        {
-            var defCapText   = HotkeyUtil.ToText(DEF_HOTKEY_CAP);
-            var defOcrText   = HotkeyUtil.ToText(DEF_HOTKEY_OCR);
-            var defLiveText  = HotkeyUtil.ToText(DEF_HOTKEY_LIVE);
-            var defFixedText = HotkeyUtil.ToText(DEF_HOTKEY_FIXED);
-
-            var curCap  = Properties.Settings.Default.HotkeyCapture ?? "";
-            var curOcr  = Properties.Settings.Default.HotkeyOcr ?? "";
-            var curLive = Properties.Settings.Default.HotkeyLive ?? "";
-
-            // Fixed 既定と衝突していたら他を既定化
-            if (HotkeyEq(defFixedText, curCap))
-            {
-                Properties.Settings.Default.HotkeyCapture = defCapText;
-                (this.textBoxKiritori as HotkeyPicker)?.SetFromText(defCapText, DEF_HOTKEY_CAP);
-            }
-            if (HotkeyEq(defFixedText, curOcr))
-            {
-                Properties.Settings.Default.HotkeyOcr = defOcrText;
-                (this.textBoxHotkeyCaptureOCR as HotkeyPicker)?.SetFromText(defOcrText, DEF_HOTKEY_OCR);
-            }
-            if (HotkeyEq(defFixedText, curLive))
-            {
-                Properties.Settings.Default.HotkeyLive = defLiveText;
-                (this.textBoxHotkeyLivePreview as HotkeyPicker)?.SetFromText(defLiveText, DEF_HOTKEY_LIVE);
-            }
-
-            Properties.Settings.Default.HotkeyCaptureFixed = defFixedText;
-            (this.textBoxHotkeyCaptureFixed as HotkeyPicker)?.SetFromText(defFixedText, DEF_HOTKEY_FIXED);
-
-            Properties.Settings.Default.Save();
-        }
-        private void RebuildShortcutsInfo()
-        {
-            this.grpShortcuts.Controls.Clear();
-
-            var tlpShortcutsInfo = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                AutoSize = true,
-                ColumnCount = 2,
-                CellBorderStyle = TableLayoutPanelCellBorderStyle.None,
-                Padding = new Padding(8),
-            };
-            tlpShortcutsInfo.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            tlpShortcutsInfo.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-
-            var capText = HotkeyTextForDisplay(Properties.Settings.Default.HotkeyCapture, DEF_HOTKEY_CAP);
-            var ocrGlobalText = HotkeyTextForDisplay(Properties.Settings.Default.HotkeyOcr, DEF_HOTKEY_OCR);
-            var liveGlobalText = HotkeyTextForDisplay(Properties.Settings.Default.HotkeyLive, DEF_HOTKEY_LIVE);
-            // var fixedGlobalText = HotkeyTextForDisplay(Properties.Settings.Default.HotkeyCaptureFixed, DEF_HOTKEY_FIXED);
-
-            AddShortcutInfo(tlpShortcutsInfo, capText, "Start capture", tagKey: "Text.StartCapture");
-            AddShortcutInfo(tlpShortcutsInfo, ocrGlobalText, "Start OCR capture", tagKey: "Text.StartOcrCapture");
-
-            AddShortcutInfo(tlpShortcutsInfo, "Ctrl + W, ESC", "Close window", tagKey: "Text.CloseWindow");
-            AddShortcutInfo(tlpShortcutsInfo, "Ctrl + C", "Copy to clipboard", tagKey: "Text.CopyToClipboard");
-            // AddShortcutInfo(tlpShortcutsInfo, "Ctrl + S",    "Save image",                         tagKey: "Text.SaveImage");
-            // AddShortcutInfo(tlpShortcutsInfo, "Ctrl + T",       "Run OCR (copy result / show toast)", tagKey: "Text.RunOCRDesc");
-
-            // AddShortcutInfo(tlpShortcutsInfo, "", "");
-            AddShortcutInfo(tlpShortcutsInfo, "", "...and more. See Shortcuts", tagKey: "Text.AndMore");
-
-            this.grpShortcuts.Controls.Add(tlpShortcutsInfo);
-        }
-
-
-        // =========================================================
-        // ================= Layout / Painting =====================
-        // =========================================================
-        /// <summary>
-        /// Infoタブのレイアウトをウィンドウ幅に応じて最適化（2カラム⇄1カラム、アイコンサイズ）
-        /// </summary>
         private void LayoutInfoTabResponsive()
         {
-            if (this.tlpInfoHeader == null || this.picAppIcon == null) return;
-
-            // フォームの表示領域に対する閾値
-            int w = this.tabInfo.ClientSize.Width;
-            bool narrow = w < 560; // 狭いときは1カラムに折り返す
-
-            // カラム切替
-            this.tlpInfoHeader.SuspendLayout();
-            if (narrow)
+            if (tlpInfoHeader == null || labelAppName == null || labelAppName.Parent == null) return;
+            var columns = tlpInfoHeader.GetColumnWidths();
+            var iconWidth = columns.Length > 0 ? columns[0] : picAppIcon.Width;
+            var maxWidth = Math.Max(120, tlpInfoHeader.ClientSize.Width - iconWidth - tlpInfoHeader.Padding.Horizontal);
+            foreach (Control c in labelAppName.Parent.Controls)
             {
-                // 1カラム：アイコン→テキストの縦並び
-                this.tlpInfoHeader.ColumnCount = 1;
-                this.tlpInfoHeader.ColumnStyles.Clear();
-                this.tlpInfoHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                // 再配置
-                if (this.tlpInfoHeader.GetControlFromPosition(0, 0) != this.picAppIcon)
-                {
-                    this.tlpInfoHeader.Controls.Clear();
-                    this.tlpInfoHeader.Controls.Add(this.picAppIcon, 0, 0);
-                    // 右側のパネル（FlowLayoutPanel）は再取得せず既存参照を使う
-                    var rightPanel = this.labelAppName.Parent;
-                    this.tlpInfoHeader.Controls.Add(rightPanel, 0, 1);
-                }
+                var limit = new Size(maxWidth, 0);
+                if (c.MaximumSize != limit) c.MaximumSize = limit;
             }
-            else
-            {
-                // 2カラム：左アイコン / 右テキスト
-                this.tlpInfoHeader.ColumnCount = 2;
-                this.tlpInfoHeader.ColumnStyles.Clear();
-                this.tlpInfoHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
-                this.tlpInfoHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                // 再配置（列0/列1へ）
-                var rightPanel = this.labelAppName.Parent;
-                if (this.tlpInfoHeader.GetControlFromPosition(0, 0) != this.picAppIcon ||
-                    this.tlpInfoHeader.GetControlFromPosition(1, 0) != rightPanel)
-                {
-                    this.tlpInfoHeader.Controls.Clear();
-                    this.tlpInfoHeader.Controls.Add(this.picAppIcon, 0, 0);
-                    this.tlpInfoHeader.Controls.Add(rightPanel, 1, 0);
-                }
-            }
-            this.tlpInfoHeader.ResumeLayout(true);
+        }
 
-            // アイコンのスケール（小さい幅では96、大きい幅では110）
-            int target = narrow ? 96 : 110;
-            if (this.picAppIcon.Size.Width != target)
-            {
-                try
-                {
-                    var src = global::Kiritori.Properties.Resources.icon_128x128;
-                    picAppIcon.Image?.Dispose();
-                    picAppIcon.Image = ScaleBitmap(src, target, target);
-                    picAppIcon.Size = new Size(target, target);
-                }
-                catch { /* ignore */ }
-            }
-
-            // テキストの最大幅（改行の自然発生を促す）
-            var infoRight = this.labelAppName.Parent as FlowLayoutPanel;
-            if (infoRight != null)
-            {
-                int padding = 24;
-                int maxw = Math.Max(200, this.tlpInfoHeader.ClientSize.Width - (narrow ? 0 : (picAppIcon.Width + padding)));
-                foreach (Control c in infoRight.Controls)
-                {
-                    c.MaximumSize = new Size(maxw, 0);
-                    c.Anchor = AnchorStyles.Left | AnchorStyles.Top;
-                }
-            }
+        private static void SuspendLanguageLayouts(Control control, List<Control> suspended)
+        {
+            if (control == null || control.IsDisposed || !control.HasChildren) return;
+            control.SuspendLayout();
+            suspended.Add(control);
+            foreach (Control child in control.Controls) SuspendLanguageLayouts(child, suspended);
         }
 
         private void SafeApplyTextsAndLayout()
@@ -1123,8 +1285,31 @@ namespace Kiritori
             try
             {
                 // ここまで来れば UI は出来上がっている
-                Localizer.Apply(this);
-                ApplyDynamicTextsSafe();
+                // FontChanged and TextChanged on nested AutoSize panels can
+                // cause hundreds of redundant layouts. Suspend every existing
+                // container for this transaction, then settle geometry once.
+                var suspended = new List<Control>();
+                try
+                {
+                    if (_languageChanging) SuspendLanguageLayouts(this, suspended);
+                    UiFont.RefreshTree(this);
+                    RefreshAdvancedUiFont();
+                    Localizer.Apply(this);
+                    ApplyDynamicTextsSafe();
+                    SyncSidebarSelection();
+                    RefreshOcrAutoLabel();
+                    RefreshPreparedPageTexts();
+                    RefreshThemeChoices();
+                }
+                finally
+                {
+                    for (int i = suspended.Count - 1; i >= 0; --i)
+                    {
+                        if (suspended[i].IsDisposed) continue;
+                        try { suspended[i].ResumeLayout(true); }
+                        catch (Exception ex) { Log.Warn("Could not resume localized layout: " + ex.Message, "Localization"); }
+                    }
+                }
                 LayoutInfoTabResponsiveSafe();
             }
             catch { /* ここで握りつぶすよりログに出す方がよければ適宜 */ }
@@ -1136,148 +1321,42 @@ namespace Kiritori
         private void InitLanguageCombo()
         {
             _initLang = true;
-
-            var items = new System.Collections.Generic.List<LangItem>();
-
-            // EXE 内の埋め込み .resources を走査してカルチャ候補を作る
-            var asm = typeof(Properties.Strings).Assembly;   // Kiritori.exe
-            var embeddedCultures = GetEmbeddedCulturesFromSatDlls(asm);
-
-            // 既定: 英語（中立）
-            items.Add(new LangItem { Text = "English (en) ✓", Culture = "en", Installed = true });
-
-            // 内蔵カルチャ（例: ja）
-            foreach (var cul in embeddedCultures.OrderBy(c => c, StringComparer.OrdinalIgnoreCase))
-            {
-                if (string.Equals(cul, "en", StringComparison.OrdinalIgnoreCase)) continue;
-                if (items.Any(x => x.Culture.Equals(cul, StringComparison.OrdinalIgnoreCase))) continue;
-
-                string display;
-                switch (cul)
-                {
-                    case "ja": display = "日本語"; break;
-                    case "fr": display = "Français"; break;
-                    case "de": display = "Deutsch"; break;
-                    case "zh-CN": display = "简体中文"; break;
-                    case "zh-TW": display = "繁體中文"; break;
-                    default: display = cul; break;
-                }
-
-                items.Add(new LangItem
-                {
-                    Text = display + " (" + cul + ") ✓",
-                    Culture = cul,
-                    Installed = true
-                });
-            }
-
-            // リポジトリ由来の言語拡張
-            var repo = ExtensionsManager.LoadRepoManifests() ?? Enumerable.Empty<ExtensionManifest>();
-            foreach (var m in repo.Where(mf => (mf != null && mf.Id != null) &&
-                                            mf.Id.StartsWith("lang_", StringComparison.OrdinalIgnoreCase)))
-            {
-                var cul = m.Id.Substring("lang_".Length);
-                if (items.Any(x => x.Culture.Equals(cul, StringComparison.OrdinalIgnoreCase))) continue;
-
-                bool installed = ExtensionsManager.IsInstalled(m.Id) ||
-                                File.Exists(Path.Combine(ExtensionsPaths.Root, "i18n", cul, "Kiritori.resources.dll"));
-                var name = string.IsNullOrEmpty(m.DisplayName) ? cul : m.DisplayName;
-
-                items.Add(new LangItem
-                {
-                    Text = name + " (" + cul + ")" + (installed ? " ✓" : ""),
-                    Culture = cul,
-                    ExtId = m.Id,
-                    Installed = installed
-                });
-            }
-
-            // i18n フォルダ直下の拾い上げ
+            cmbLanguage.SelectedIndexChanged -= cmbLanguage_SelectedIndexChanged;
+            cmbLanguage.BeginUpdate();
             try
             {
-                var i18n = Path.Combine(ExtensionsPaths.Root, "i18n");
-                if (Directory.Exists(i18n))
-                {
-                    foreach (var culDir in Directory.EnumerateDirectories(i18n))
-                    {
-                        var cul = Path.GetFileName(culDir);
-                        if (items.Any(x => x.Culture.Equals(cul, StringComparison.OrdinalIgnoreCase))) continue;
-                        if (File.Exists(Path.Combine(culDir, "Kiritori.resources.dll")))
-                        {
-                            items.Add(new LangItem
-                            {
-                                Text = cul + " (" + cul + ") ✓",
-                                Culture = cul,
-                                ExtId = "lang_" + cul,
-                                Installed = true
-                            });
-                        }
-                    }
-                }
+                cmbLanguage.Items.Clear();
+                cmbLanguage.DisplayMember = nameof(LangItem.Text);
+                cmbLanguage.Items.Add(new LangItem { Text = "English (en)", Culture = "en" });
+                if (SatelliteBootstrapper.JapaneseAvailable)
+                    cmbLanguage.Items.Add(new LangItem { Text = "日本語 (ja)", Culture = "ja" });
+
+                // Display the language actually in use, including runtime
+                // fallback; don't rewrite the saved language on startup.
+                var active = SatelliteBootstrapper.EffectiveCulture(CultureInfo.CurrentUICulture.Name).Name;
+                cmbLanguage.SelectedIndex = active == "ja" && cmbLanguage.Items.Count > 1 ? 1 : 0;
             }
-            catch { /* ignore */ }
-
-            // UI 反映
-            cmbLanguage.BeginUpdate();
-            cmbLanguage.Items.Clear();
-            foreach (var it in items.OrderBy(i => i.Culture, StringComparer.OrdinalIgnoreCase))
-                cmbLanguage.Items.Add(it);
-            cmbLanguage.EndUpdate();
-
-            var saved = Properties.Settings.Default.UICulture;
-            if (string.IsNullOrWhiteSpace(saved))
-                saved = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
-
-            int index = 0;
-            for (int i = 0; i < cmbLanguage.Items.Count; i++)
+            finally
             {
-                var it = (LangItem)cmbLanguage.Items[i];
-                if (it.Culture.Equals(saved, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
+                cmbLanguage.EndUpdate();
+                cmbLanguage.SelectedIndexChanged += cmbLanguage_SelectedIndexChanged;
+                _initLang = false;
             }
-
-            cmbLanguage.SelectedIndexChanged -= cmbLanguage_SelectedIndexChanged;
-            cmbLanguage.DisplayMember = nameof(LangItem.Text);
-            cmbLanguage.SelectedIndex = index;
-            cmbLanguage.SelectedIndexChanged += cmbLanguage_SelectedIndexChanged;
-
-            _initLang = false;
         }
-        
-        private static readonly Regex RxSat =
-            new Regex(@"(?:^|[.\\])i18n\.([^\.\\]+)\.Kiritori\.resources\.dll$",
-                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        private static System.Collections.Generic.List<string> GetEmbeddedCulturesFromSatDlls(Assembly asm)
-        {
-            var list = new System.Collections.Generic.List<string>();
-            foreach (var rn in asm.GetManifestResourceNames())
-            {
-                var m = RxSat.Match(rn);
-                if (m.Success)
-                {
-                    var cul = m.Groups[1].Value;    // 例: "ja"
-                    if (!string.IsNullOrWhiteSpace(cul) &&
-                        !list.Contains(cul, StringComparer.OrdinalIgnoreCase))
-                    {
-                        list.Add(cul);
-                    }
-                }
-            }
-            return list;
-        }
         private void UpdateVersionLabel()
         {
             var asm = Assembly.GetExecutingAssembly();
+            if (chkIncludePrereleases != null && toolTip1 != null)
+                toolTip1.SetToolTip(chkIncludePrereleases, SR.T("Update.ChannelTip"));
             var infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
                         ?? Application.ProductVersion;
             var buildDate = GetAssemblyWriteTime(asm);
 
-            this.labelVersion.Text = string.Format(
-                CultureInfo.InvariantCulture,
-                "Version {0}  Build Date: {1:dd MMM, yyyy}",
-                infoVer,
-                buildDate
-            );
+            if (labelVersion != null && !labelVersion.IsDisposed)
+                labelVersion.Text = SR.F("Update.VersionFormat", "Version {0}", infoVer);
+            if (labelBuildDate != null && !labelBuildDate.IsDisposed)
+                labelBuildDate.Text = SR.F("Update.BuildDateFormat", "Build date: {0:d}", buildDate);
         }
 
         private static void OpenSettingsStartupApps()
@@ -1301,9 +1380,8 @@ namespace Kiritori
                 catch
                 {
                     MessageBox.Show(
-                        "Could not open Windows Settings.\n" +
-                        "Please open 'Settings > Apps > Startup' manually and enable Kiritori.",
-                        "Startup Settings", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        SR.T("Startup.OpenSettingsFailed", "Could not open Windows Settings.\nPlease open 'Settings > Apps > Startup' manually and enable Kiritori."),
+                        SR.T("Startup.SettingsTitle", "Startup Settings"), MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
             }
         }
@@ -1336,8 +1414,8 @@ namespace Kiritori
             catch (Exception ex)
             {
                 MessageBox.Show(
-                    "Could not open Startup folder.\n" + ex.Message,
-                    "Startup Folder", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    SR.T("Startup.OpenFolderFailed", "Could not open Startup folder.") + "\n" + ex.Message,
+                    SR.T("Startup.FolderTitle", "Startup Folder"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1369,6 +1447,11 @@ namespace Kiritori
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (_installingManagedUpdate && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true; // Windows uses this HWND for the update consent dialog.
+                return;
+            }
             // 最初にスキップ判定（ここで終わればダイアログは出ない）
             if (AppShutdown.ExitConfirmed)
             {
@@ -1378,6 +1461,14 @@ namespace Kiritori
             if (e.CloseReason == CloseReason.WindowsShutDown)
             {
                 base.OnFormClosing(e);
+                return;
+            }
+
+            // The short queued language transaction owns this window until it
+            // has either persisted or restored the prior selection.
+            if (_languageChanging && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
                 return;
             }
 
@@ -1494,14 +1585,7 @@ namespace Kiritori
             // }
 
             // バージョン/ビルド日（ファイルの更新時刻を採用：再現性◎）
-            var asm = Assembly.GetExecutingAssembly();
-            var infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
-                        ?? Application.ProductVersion;
-            var buildDate = GetAssemblyWriteTime(asm);
-
-            if (labelVersion != null && !labelVersion.IsDisposed)
-                labelVersion.Text = string.Format(CultureInfo.InvariantCulture,
-                    "Version {0}  Build Date: {1:dd MMM, yyyy}", infoVer, buildDate);
+            UpdateVersionLabel();
 
             if (labelCopyRight != null && !labelCopyRight.IsDisposed)
                 labelCopyRight.Text = "© 2013–" + DateTime.Now.Year.ToString(CultureInfo.InvariantCulture);
@@ -1598,37 +1682,6 @@ namespace Kiritori
 
             LayoutInfoTabResponsive();
         }
-        private static bool HasUiSatellite(string culture)
-        {
-            if (string.IsNullOrWhiteSpace(culture)) return false;
-
-            var ci = new CultureInfo(culture);
-            var asm = typeof(PrefForm).Assembly;
-            var names = asm.GetManifestResourceNames();
-
-            // 1) EXE に埋め込まれた i18n.*.Kiritori.resources.dll があるか？
-            var regex = new System.Text.RegularExpressions.Regex(
-                @"(?:^|[.\\])i18n\." + System.Text.RegularExpressions.Regex.Escape(ci.Name) + @"\.Kiritori\.resources\.dll$",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-
-            if (names.Any(n => regex.IsMatch(n)))
-                return true;
-
-            // 2) Costura により埋め込まれた衛星DLLがあるか？
-            var needle = ".resources." + ci.Name.ToLowerInvariant() + ".dll";
-            if (names.Any(n =>
-                n.StartsWith("costura.", StringComparison.OrdinalIgnoreCase) &&
-                n.ToLowerInvariant().Contains(needle)))
-                return true;
-
-            // 3) ディスク上のサテライトDLL（従来の bin\Debug\ja\Kiritori.resources.dll 等）
-            var baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            var jaDll = Path.Combine(baseDir, ci.Name, asm.GetName().Name + ".resources.dll");
-            if (File.Exists(jaDll)) return true;
-
-            return false;
-        }
-
         // === Settings のスナップショット（ハッシュ）を作る ===
         static void DumpControlBindings(Form f)
         {

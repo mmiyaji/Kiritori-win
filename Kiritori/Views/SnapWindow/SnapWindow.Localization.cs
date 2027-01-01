@@ -40,6 +40,8 @@ namespace Kiritori
 
         private void ApplyAllContextMenusLocalization()
         {
+            // The normal menu may be detached while text selection owns the image.
+            if (rightContextMenuStrip != null) ApplyToolStripLocalization(rightContextMenuStrip.Items);
             if (this.ContextMenuStrip != null)
                 ApplyToolStripLocalization(this.ContextMenuStrip.Items);
 

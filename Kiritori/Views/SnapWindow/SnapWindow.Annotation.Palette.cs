@@ -1,21 +1,33 @@
-using Kiritori.Helpers;
+﻿using Kiritori.Helpers;
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Collections.Generic;
-using System.IO;
-using System.Text;
+using System.Linq;
 using System.Runtime.InteropServices;
-using Svg;
 using System.Windows.Forms;
 
 namespace Kiritori
 {
     public partial class SnapWindow
     {
-        private static readonly object AnnotationSvgLock = new object();
-        private readonly Dictionary<string, Bitmap> _annotationSvgBitmaps = new Dictionary<string, Bitmap>();
         private Button _annotationRedoButton;
+        private Button _annotationCopyButton, _annotationSaveButton;
+        private PaletteActionButton _annotationToolPickerButton, _annotationArrowPickerButton;
+        private ContextMenuStrip _annotationArrowPickerMenu;
+        private readonly List<Bitmap> _annotationArrowMenuImages = new List<Bitmap>();
+        private static readonly AnnotationArrowStyle[] ArrowPickerOrder =
+        {
+            AnnotationArrowStyle.Tapered, AnnotationArrowStyle.Single, AnnotationArrowStyle.Double,
+            AnnotationArrowStyle.Line, AnnotationArrowStyle.Block
+        };
+        private ContextMenuStrip _annotationToolPickerMenu, _annotationOverflowMenu;
+        private ToolStripMenuItem _annotationClearOverflowItem;
+        private AnnotationTool _annotationSecondaryTool = AnnotationTool.Step;
+        private int _annotationPaletteLayoutDpi;
+        private Size _annotationPaletteLayoutArea;
+        private Panel _annotationTopSpacer;
+        private PaletteNumericFrame _annotationWidthFrame;
         private ToolStripMenuItem _annotationRedoMenuItem;
         private static readonly Color[] AnnotationColors =
         {
@@ -44,7 +56,7 @@ namespace Kiritori
             pictureBox1.MouseUp += PictureBox1_MouseUpAnnotations;
             pictureBox1.MouseDoubleClick += (s, e) =>
             {
-                if (_annotationMode && e.Button == MouseButtons.Left) EditSelectedAnnotationText();
+                if (_annotationMode && _annotationTool == AnnotationTool.Move && e.Button == MouseButtons.Left) BeginInlineSelectedText();
             };
             pictureBox1.Disposed += (s, e) => RestoreStandardMouseHandlers();
             CreateAnnotationPalette();
@@ -84,116 +96,164 @@ namespace Kiritori
         private void CreateAnnotationPalette()
         {
             if (_annotationPalette != null) return;
+            ThemeColors.Refresh();
             _annotationPalette = new AnnotationPaletteWindow(this)
             {
                 Name = "AnnotationPalette",
                 Tag = "loc:Annotation.Title",
                 StartPosition = FormStartPosition.Manual,
-                FormBorderStyle = FormBorderStyle.FixedToolWindow,
+                FormBorderStyle = FormBorderStyle.None,
                 ShowInTaskbar = false,
                 MaximizeBox = false,
                 MinimizeBox = false,
                 AutoScaleMode = AutoScaleMode.None,
-                BackColor = SystemColors.Control,
-                ForeColor = SystemColors.ControlText,
+                BackColor = SettingsPalette.Canvas,
+                ForeColor = SettingsPalette.Text,
                 AutoScroll = false
             };
             _annotationPaletteTips = new ToolTip { ShowAlways = true, AutoPopDelay = 10000 };
-            var toolbar = new FlowLayoutPanel { WrapContents = true, TabIndex = 0 };
-            _annotationPaletteRows = new[] { toolbar };
-            _annotationPalette.Controls.Add(toolbar);
-            var toolsRow = new FlowLayoutPanel { WrapContents = false, Margin = Padding.Empty };
-            toolbar.Controls.Add(toolsRow);
-            var toolKeys = new[] { "Move", "Rectangle", "Arrow", "Text", "Step", "Mosaic" };
+            var toolsRow = NewAnnotationRow(0);
+            var optionsRow = NewAnnotationRow(1);
+            _annotationPaletteRows = new[] { toolsRow, optionsRow };
+            _annotationPalette.Controls.AddRange(_annotationPaletteRows);
+
+            // Frequently used tools have their own button. Secondary tools
+            // share a picker whose icon remembers the last selected tool.
+            var toolKeys = new[] { "Move", "Rectangle", "Arrow", "Text" };
             _annotationToolButtons = new RadioButton[toolKeys.Length];
             for (var i = 0; i < toolKeys.Length; i++)
             {
                 var tool = (AnnotationTool)i;
                 var glyph = toolKeys[i];
-                var button = CreateAnnotationChoice("Annotation." + glyph, 30);
-                button.Paint += (s, e) => DrawAnnotationGlyph(e.Graphics, button.ClientRectangle, glyph, button.ForeColor, _annotationPalette.UiDpi);
+                var button = CreateAnnotationChoice("Annotation." + glyph, 34);
+                button.ContentPaint = g => DrawAnnotationGlyph(g, button.ClientRectangle,
+                    tool == AnnotationTool.Arrow ? GetAnnotationArrowGlyph(CurrentAnnotationArrowStyle()) : GetAnnotationToolGlyph(tool),
+                    button.GlyphColor, _annotationPalette.UiDpi);
                 button.CheckedChanged += (s, e) =>
                 {
                     if (button.Checked && !_updatingAnnotationPalette) SetAnnotationTool(tool);
                 };
                 _annotationToolButtons[i] = button;
                 toolsRow.Controls.Add(button);
+                if (tool == AnnotationTool.Arrow)
+                {
+                    _annotationArrowPickerMenu = new ContextMenuStrip { ShowCheckMargin = true, ShowImageMargin = true };
+                    _annotationArrowPickerButton = CreateAnnotationAction("Annotation.ArrowStyles", 26, (s, e) => ShowAnnotationArrowPicker());
+                    _annotationArrowPickerButton.AccessibleRole = AccessibleRole.ButtonDropDown;
+                    _annotationArrowPickerButton.Outlined = true;
+                    _annotationArrowPickerButton.ContentPaint = g => DrawPaletteChevron(g,
+                        _annotationArrowPickerButton.Width / 2f, _annotationArrowPickerButton.Height / 2f,
+                        _annotationPalette.UiDpi / 96f, _annotationArrowPickerButton.GlyphColor);
+                    toolsRow.Controls.Add(_annotationArrowPickerButton);
+                }
             }
-            toolbar.Controls.Add(CreateAnnotationDivider());
-            var colorRow = new FlowLayoutPanel { WrapContents = false, Margin = Padding.Empty };
-            toolbar.Controls.Add(colorRow);
+            _annotationToolPickerMenu = new ContextMenuStrip { ShowCheckMargin = true, ShowImageMargin = true };
+            foreach (var candidate in new[] { AnnotationTool.Ellipse, AnnotationTool.Pen, AnnotationTool.Highlighter, AnnotationTool.Step, AnnotationTool.Mosaic })
+            {
+                var tool = candidate;
+                if (tool == AnnotationTool.Step) _annotationToolPickerMenu.Items.Add(new ToolStripSeparator());
+                var item = new AnnotationIconMenuItem(GetAnnotationToolGlyph(tool)) { Name = "Annotation." + tool, Tag = tool };
+                item.Click += (s, e) => SetAnnotationTool(tool);
+                _annotationToolPickerMenu.Items.Add(item);
+            }
+            _annotationToolPickerButton = CreateAnnotationAction("Annotation.ToolPicker", 46, (s, e) =>
+            {
+                UpdateAnnotationToolPickerState();
+                _annotationToolPickerMenu.Show(_annotationToolPickerButton, new Point(0, _annotationToolPickerButton.Height));
+            });
+            _annotationToolPickerButton.AccessibleRole = AccessibleRole.ButtonDropDown;
+            _annotationToolPickerButton.ContentPaint = g => DrawAnnotationDropdownGlyph(g, _annotationToolPickerButton,
+                GetAnnotationToolGlyph(_annotationSecondaryTool));
+            toolsRow.Controls.Add(_annotationToolPickerButton);
+            _annotationTopSpacer = new Panel { Width = 1, Height = 34, TabStop = false, BackColor = Color.Transparent };
+            toolsRow.Controls.Add(_annotationTopSpacer);
+            toolsRow.Controls.Add(CreateAnnotationDivider());
+
+            _annotationUndoButton = CreateAnnotationAction("Annotation.Undo", 34, (s, e) => UndoLastAnnotation());
+            _annotationRedoButton = CreateAnnotationAction("Annotation.Redo", 34, (s, e) => RedoAnnotation());
+            // Clear remains accessible in both the palette overflow and Edit menu.
+            _annotationOverflowMenu = new ContextMenuStrip();
+            _annotationClearOverflowItem = new AnnotationIconMenuItem(UiIconKind.Delete) { Name = "Annotation.Clear" };
+            _annotationClearOverflowItem.Click += (s, e) => ClearAnnotations();
+            _annotationOverflowMenu.Items.Add(_annotationClearOverflowItem);
+            _annotationClearButton = CreateAnnotationAction("Annotation.MoreActions", 32, (s, e) =>
+                _annotationOverflowMenu.Show(_annotationClearButton, new Point(0, _annotationClearButton.Height)));
+            _annotationClearButton.AccessibleRole = AccessibleRole.ButtonDropDown;
+            _annotationDoneButton = CreateAnnotationAction("Annotation.Done", 40, (s, e) => FinishAnnotationsFromPalette());
+            ((PaletteActionButton)_annotationDoneButton).Primary = true;
+            BindAnnotationActionGlyph(_annotationUndoButton, UiIconKind.Undo);
+            BindAnnotationActionGlyph(_annotationRedoButton, UiIconKind.Redo);
+            BindAnnotationActionGlyph(_annotationClearButton, UiIconKind.More);
+            BindAnnotationActionGlyph(_annotationDoneButton, UiIconKind.Done);
+            toolsRow.Controls.AddRange(new Control[] { _annotationUndoButton, _annotationRedoButton,
+                CreateAnnotationDivider(), _annotationDoneButton, _annotationClearButton });
+
             _annotationColorButtons = new RadioButton[AnnotationColors.Length];
             for (var i = 0; i < AnnotationColors.Length; i++)
             {
                 var color = AnnotationColors[i];
-                var button = CreateAnnotationChoice("Annotation.Color." + AnnotationColorKeys[i], 20);
-                // Color swatches are toolbar commands. AutoCheck also changes a
-                // RadioButton when it regains focus, which can reapply the color
-                // that was selected before a modal custom-color dialog opened.
+                var button = CreateAnnotationChoice("Annotation.Color." + AnnotationColorKeys[i], 30);
                 button.AutoCheck = false;
-                button.Paint += (s, e) =>
-                {
-                    var size = Math.Max(8, (int)Math.Round(12 * _annotationPalette.UiDpi / 96f));
-                    var rect = new Rectangle((button.Width - size) / 2, (button.Height - size) / 2, size, size);
-                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                    using (var brush = new SolidBrush(button.Enabled ? color : SystemColors.ControlDark))
-                    using (var pen = new Pen(button.Checked ? SystemColors.HighlightText : SystemColors.ControlDarkDark))
-                    {
-                        e.Graphics.FillEllipse(brush, rect);
-                        e.Graphics.DrawEllipse(pen, rect);
-                    }
-                };
+                button.Swatch = true;
+                button.ContentPaint = g => DrawAnnotationDirectSwatch(g, button, color);
                 button.Click += (s, e) =>
                 {
                     if (!_updatingAnnotationPalette)
                         SetAnnotationColor(color, CreateFillColorFromStroke(color));
                 };
                 _annotationColorButtons[i] = button;
-                colorRow.Controls.Add(button);
+                optionsRow.Controls.Add(button);
             }
-            _annotationColorMenu = new ContextMenuStrip();
+            _annotationColorMenu = new ContextMenuStrip { ShowCheckMargin = true, ShowImageMargin = true };
             for (var i = 0; i < AnnotationExtendedColors.Length; i++)
                 AddAnnotationColorMenuItem(AnnotationExtendedColorKeys[i], AnnotationExtendedColors[i]);
             _annotationColorMenu.Items.Add(new ToolStripSeparator());
             var moreColors = new ToolStripMenuItem(SR.T("Annotation.Color.More"))
             {
-                Name = "Annotation.Color.More",
-                AccessibleName = SR.T("Annotation.Color.More"),
-                AccessibleDescription = SR.T("Annotation.Color.MoreHint"),
-                AccessibleRole = AccessibleRole.MenuItem
+                Name = "Annotation.Color.More", AccessibleName = SR.T("Annotation.Color.More"),
+                AccessibleDescription = SR.T("Annotation.Color.MoreHint"), AccessibleRole = AccessibleRole.MenuItem
             };
             moreColors.Click += (s, e) => ShowAnnotationCustomColorDialog();
             _annotationColorMenu.Items.Add(moreColors);
-            _annotationColorMenuButton = CreateAnnotationAction("Annotation.Color.More", 24, (s, e) => ShowAnnotationColorMenu());
+            _annotationColorMenuButton = CreateAnnotationAction("Annotation.Color.More", 38, (s, e) => ShowAnnotationColorMenu());
             _annotationColorMenuButton.AccessibleRole = AccessibleRole.ButtonDropDown;
-            _annotationColorMenuButton.Paint += (s, e) => DrawAnnotationColorMenuButton(e.Graphics);
-            colorRow.Controls.Add(_annotationColorMenuButton);
-            toolbar.Controls.Add(CreateAnnotationDivider());
-            _annotationStyleMenu = new ContextMenuStrip();
-            _annotationStyleButton = CreateAnnotationAction("Annotation.Style", 32, (s, e) => ShowAnnotationStyleMenu());
+            ((PaletteActionButton)_annotationColorMenuButton).ContentPaint = g => DrawAnnotationColorMenuButton(g);
+            optionsRow.Controls.Add(_annotationColorMenuButton);
+            optionsRow.Controls.Add(CreateAnnotationDivider());
+
+            _annotationStyleMenu = new ContextMenuStrip { ShowCheckMargin = true, ShowImageMargin = true };
+            _annotationStyleButton = CreateAnnotationAction("Annotation.Style", 48, (s, e) => ShowAnnotationStyleMenu());
             _annotationStyleButton.AccessibleRole = AccessibleRole.ButtonDropDown;
-            _annotationStyleButton.Paint += (s, e) =>
+            ((PaletteActionButton)_annotationStyleButton).Outlined = true;
+            ((PaletteActionButton)_annotationStyleButton).ContentPaint = g =>
             {
-                var selected = GetSelectedAnnotation();
-                var tool = GetAnnotationStyleTool();
-                var glyph = tool == AnnotationTool.Rectangle
-                    ? (selected == null ? _annotationRectangleStyle : selected.RectangleStyle).ToString()
-                    : tool == AnnotationTool.Arrow ? (selected == null ? _annotationArrowStyle : selected.ArrowStyle).ToString()
-                    : tool.ToString();
-                DrawAnnotationGlyph(e.Graphics, _annotationStyleButton.ClientRectangle, glyph,
-                    _annotationStyleButton.Enabled ? SystemColors.ControlText : SystemColors.GrayText, _annotationPalette.UiDpi);
-                var dpiScale = _annotationPalette.UiDpi / 96f;
-                var x = _annotationStyleButton.Width - 6 * dpiScale;
-                var y = _annotationStyleButton.Height - 5 * dpiScale;
-                using (var brush = new SolidBrush(_annotationStyleButton.Enabled ? SystemColors.ControlText : SystemColors.GrayText))
-                    e.Graphics.FillPolygon(brush, new[] { new PointF(x - 2 * dpiScale, y), new PointF(x + 2 * dpiScale, y), new PointF(x, y + 2 * dpiScale) });
+                var button = (PaletteActionButton)_annotationStyleButton;
+                if (button.Enabled) DrawAnnotationDropdownGlyph(g, button, GetCurrentAnnotationStyleGlyph());
+                else
+                {
+                    var scale = _annotationPalette.UiDpi / 96f;
+                    using (var pen = new Pen(button.GlyphColor, Math.Max(1f, 1.5f * scale))
+                    { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    {
+                        var state = g.Save();
+                        try
+                        {
+                            g.SmoothingMode = SmoothingMode.AntiAlias;
+                            g.DrawLine(pen, button.Width / 2f - 4 * scale, button.Height / 2f,
+                                button.Width / 2f + 4 * scale, button.Height / 2f);
+                        }
+                        finally { g.Restore(state); }
+                    }
+                }
             };
-            toolbar.Controls.Add(_annotationStyleButton);
-            _annotationWidthInput = new NumericUpDown { Minimum = 2, Maximum = 16, Value = 2, Width = 40 };
+            optionsRow.Controls.Add(_annotationStyleButton);
+            _annotationWidthInput = new PaletteWidthInput { Minimum = 2, Maximum = 16, Value = 2, Width = 54,
+                BorderStyle = BorderStyle.None, TextAlign = HorizontalAlignment.Center, BackColor = SettingsPalette.Card };
             _annotationWidthInput.ValueChanged += (s, e) =>
             {
                 if (_updatingAnnotationPalette) return;
                 var width = (int)_annotationWidthInput.Value;
+                if (!CommitInlineText()) { RefreshAnnotationUi(); return; }
                 var tool = GetAnnotationStyleTool();
                 if (tool == AnnotationTool.Text || tool == AnnotationTool.Step) SetAnnotationFontSize(width);
                 else
@@ -205,57 +265,173 @@ namespace Kiritori
                 }
                 RefreshAnnotationUi();
             };
-            toolbar.Controls.Add(_annotationWidthInput);
-            toolbar.Controls.Add(CreateAnnotationDivider());
-            _annotationUndoButton = CreateAnnotationAction("Annotation.Undo", 30, (s, e) => UndoLastAnnotation());
-            _annotationRedoButton = CreateAnnotationAction("Annotation.Redo", 30, (s, e) => RedoAnnotation());
-            _annotationClearButton = CreateAnnotationAction("Annotation.Clear", 30, (s, e) => ClearAnnotations());
-            _annotationDoneButton = CreateAnnotationAction("Annotation.Done", 34, (s, e) => FinishAnnotationsFromPalette());
-            _annotationUndoButton.Paint += (s, e) => DrawAnnotationGlyph(e.Graphics, _annotationUndoButton.ClientRectangle, "Undo", _annotationUndoButton.Enabled ? SystemColors.ControlText : SystemColors.GrayText, _annotationPalette.UiDpi);
-            _annotationRedoButton.Paint += (s, e) => DrawAnnotationGlyph(e.Graphics, _annotationRedoButton.ClientRectangle, "Redo", _annotationRedoButton.Enabled ? SystemColors.ControlText : SystemColors.GrayText, _annotationPalette.UiDpi);
-            _annotationClearButton.Paint += (s, e) => DrawAnnotationGlyph(e.Graphics, _annotationClearButton.ClientRectangle, "Clear", _annotationClearButton.Enabled ? SystemColors.ControlText : SystemColors.GrayText, _annotationPalette.UiDpi);
-            _annotationDoneButton.Paint += (s, e) => DrawAnnotationGlyph(e.Graphics, _annotationDoneButton.ClientRectangle, "Done", SystemColors.HighlightText, _annotationPalette.UiDpi);
-            _annotationDoneButton.BackColor = SystemColors.Highlight;
-            _annotationDoneButton.ForeColor = SystemColors.HighlightText;
-            _annotationDoneButton.FlatAppearance.BorderColor = SystemColors.Highlight;
-            toolbar.Controls.AddRange(new Control[] { _annotationUndoButton, _annotationRedoButton, _annotationClearButton, _annotationDoneButton });
+            _annotationWidthFrame = new PaletteNumericFrame(_annotationWidthInput,
+                () => GetSelectedAnnotation()?.StrokeColor ?? _annotationStrokeColor,
+                () => GetAnnotationStyleTool() == AnnotationTool.Text || GetAnnotationStyleTool() == AnnotationTool.Step);
+            optionsRow.Controls.Add(_annotationWidthFrame);
+            optionsRow.Controls.Add(CreateAnnotationDivider());
+            _annotationCopyButton = CreateAnnotationAction("Annotation.Copy", 64, (s, e) => ExecuteWindowShortcut(WindowShortcutAction.Copy));
+            _annotationSaveButton = CreateAnnotationAction("Annotation.Save", 64, (s, e) => ExecuteWindowShortcut(WindowShortcutAction.Save));
+            BindAnnotationActionGlyph(_annotationCopyButton, UiIconKind.Copy, true);
+            BindAnnotationActionGlyph(_annotationSaveButton, UiIconKind.Save, true);
+            optionsRow.Controls.AddRange(new Control[] { _annotationCopyButton, _annotationSaveButton });
             _annotationPalette.DpiChanged += (s, e) => QueueAnnotationPaletteLayout();
+            _annotationWidthFrame.RefreshColors();
+            foreach (var menu in new[] { _annotationToolPickerMenu, _annotationOverflowMenu, _annotationColorMenu, _annotationStyleMenu, _annotationArrowPickerMenu })
+                if (menu != null) menu.Opening += (s, e) => PrepareAnnotationMenu((ContextMenuStrip)s);
             ApplyAnnotationPaletteLocalization();
         }
 
-        private RadioButton CreateAnnotationChoice(string key, int width)
-        {
-            return new RadioButton
-            {
-                Appearance = Appearance.Button, AutoCheck = true, TextAlign = ContentAlignment.MiddleCenter,
-                Name = key, Width = width, Height = 30, FlatStyle = FlatStyle.Flat,
-                FlatAppearance = { BorderSize = 0, CheckedBackColor = SystemColors.Highlight },
-                UseVisualStyleBackColor = false
-            };
-        }
+        private static FlowLayoutPanel NewAnnotationRow(int index)
+            => new FlowLayoutPanel { WrapContents = true, TabIndex = index, Margin = Padding.Empty,
+                BackColor = Color.Transparent, Padding = Padding.Empty };
+
+        private PaletteChoice CreateAnnotationChoice(string key, int width)
+            => new PaletteChoice { Appearance = Appearance.Button, AutoCheck = true,
+                Name = key, Width = width, Height = 34, FlatStyle = FlatStyle.Flat,
+                UseVisualStyleBackColor = false };
 
         private Control CreateAnnotationDivider()
         {
-            var divider = new Panel { Width = 8, Height = 30, TabStop = false };
+            var divider = new Panel { Width = 8, Height = 34, TabStop = false, BackColor = Color.Transparent };
             divider.Paint += (s, e) =>
             {
-                using (var pen = new Pen(SystemColors.ControlLight))
+                using (var pen = new Pen(SettingsPalette.Border))
                     e.Graphics.DrawLine(pen, divider.Width / 2, divider.Height / 5, divider.Width / 2, divider.Height * 4 / 5);
             };
             return divider;
         }
 
-        private Button CreateAnnotationAction(string key, int width, EventHandler action)
+        private PaletteActionButton CreateAnnotationAction(string key, int width, EventHandler action)
         {
-            var button = new Button { Name = key, Width = width, Height = 30, FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = true };
-            button.FlatAppearance.BorderSize = 0;
-            button.Click += action;
+            var button = new PaletteActionButton { Name = key, Width = width, Height = 34,
+                FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false };
+            button.Click += (sender, e) => { if (CommitInlineText()) action(sender, e); };
             return button;
+        }
+
+        private void BindAnnotationActionGlyph(Button button, UiIconKind glyph, bool text = false)
+        {
+            var action = (PaletteActionButton)button;
+            action.ContentPaint = graphics =>
+            {
+                var bounds = action.ClientRectangle;
+                if (!text)
+                {
+                    DrawAnnotationGlyph(graphics, bounds, glyph, action.GlyphColor, _annotationPalette.UiDpi);
+                    return;
+                }
+                var dpi = _annotationPalette.UiDpi;
+                int scale(int value) => Math.Max(1, (int)Math.Round(value * dpi / 96f));
+                int textWidth = TextRenderer.MeasureText(action.Text, action.Font, Size.Empty, TextFormatFlags.NoPadding).Width;
+                var icon = new Rectangle(Math.Max(scale(4), (bounds.Width - textWidth - scale(24)) / 2), 0, scale(20), bounds.Height);
+                DrawAnnotationGlyph(graphics, icon, glyph, action.GlyphColor, dpi);
+                var caption = new Rectangle(icon.Right + scale(4), 0, Math.Max(1, bounds.Right - icon.Right - scale(7)), bounds.Height);
+                TextRenderer.DrawText(graphics, action.Text, action.Font, caption, action.GlyphColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            };
+        }
+
+        private void DrawAnnotationDropdownGlyph(Graphics graphics, PaletteActionButton button, UiIconKind glyph)
+        {
+            var scale = _annotationPalette.UiDpi / 96f;
+            var glyphBounds = new Rectangle(0, 0, Math.Max(1, button.Width - (int)(13 * scale)), button.Height);
+            DrawAnnotationGlyph(graphics, glyphBounds, glyph, button.GlyphColor, _annotationPalette.UiDpi);
+            DrawPaletteChevron(graphics, button.Width - 9 * scale, button.Height / 2f, scale, button.GlyphColor);
+        }
+
+        private static void DrawPaletteChevron(Graphics graphics, float x, float y, float scale, Color color)
+        {
+            int size = Math.Max(1, (int)Math.Round(14 * scale));
+            var bounds = new Rectangle((int)Math.Round(x - size / 2f), (int)Math.Round(y - size / 2f), size, size);
+            UiIcon.Draw(graphics, bounds, UiIconKind.ChevronDown, color, size);
+        }
+
+        private void DrawAnnotationDirectSwatch(Graphics graphics, PaletteChoice button, Color color)
+        {
+            var scale = _annotationPalette.UiDpi / 96f;
+            int size = Math.Max(8, (int)Math.Round(18 * scale));
+            var rect = new Rectangle((button.Width - size) / 2, (button.Height - size) / 2, size, size);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var brush = new SolidBrush(button.Enabled ? color : SystemColors.ControlDark))
+            using (var outline = new Pen(SystemInformation.HighContrast ? SystemColors.WindowText : Color.FromArgb(130, SettingsPalette.Text), Math.Max(1f, scale)))
+            {
+                graphics.FillEllipse(brush, rect);
+                graphics.DrawEllipse(outline, rect);
+            }
+            if (button.Checked)
+            {
+                rect.Inflate(Math.Max(2, (int)Math.Round(3 * scale)), Math.Max(2, (int)Math.Round(3 * scale)));
+                using (var ring = new Pen(SettingsPalette.Accent, Math.Max(1.5f, 1.5f * scale)))
+                    graphics.DrawEllipse(ring, rect);
+            }
+        }
+
+        // Keep hint aliases derived from the actual shortcut routing. A custom
+        // action (or registered global shortcut) takes precedence over an alias.
+        private static bool IsAnnotationAliasAvailable(Keys key, WindowShortcutMap map, HashSet<Keys> globalKeys)
+            => !map.TryResolve(key, out _) && !globalKeys.Contains(key);
+
+        private void RefreshAnnotationToolShortcutHints()
+        {
+            if (_annotationPalette == null || _annotationPalette.IsDisposed || _annotationToolButtons == null) return;
+            var keys = new[] { "Move", "Rectangle", "Arrow", "Text" };
+            var aliases = new[] { new[] { Keys.M, Keys.V }, new[] { Keys.R }, new[] { Keys.A }, new[] { Keys.T } };
+            var map = WindowShortcutMap.Current;
+            var globalKeys = new HashSet<Keys>(WindowShortcutMap.GlobalKeys());
+            for (int i = 0; i < keys.Length; i++)
+            {
+                var button = _annotationToolButtons[i];
+                var key = "Annotation." + keys[i];
+                button.AccessibleName = SR.T(key);
+                button.AccessibleDescription = SR.T(key + "Hint");
+                var available = aliases[i].Where(keyData => IsAnnotationAliasAvailable(keyData, map, globalKeys)).Select(WindowShortcutMap.ToDisplayText).ToArray();
+                var shortcut = available.Length == 0 ? "" : " (" + string.Join(", ", available) + ")";
+                _annotationPaletteTips.SetToolTip(button, button.AccessibleName + shortcut + "\n" + button.AccessibleDescription);
+            }
+            UpdateAnnotationToolPickerState();
+        }
+
+        private void UpdateAnnotationToolPickerState()
+        {
+            if (_annotationToolPickerButton == null) return;
+            bool secondary = (int)_annotationTool >= _annotationToolButtons.Length;
+            if (secondary) _annotationSecondaryTool = _annotationTool;
+            _annotationToolPickerButton.Selected = secondary;
+            var map = WindowShortcutMap.Current;
+            var globalKeys = new HashSet<Keys>(WindowShortcutMap.GlobalKeys());
+            foreach (ToolStripItem toolItem in _annotationToolPickerMenu.Items)
+            {
+                if (!(toolItem is ToolStripMenuItem item) || !(item.Tag is AnnotationTool tool)) continue;
+                var toolKey = "Annotation." + tool;
+                var alias = tool == AnnotationTool.Ellipse ? Keys.O : tool == AnnotationTool.Pen ? Keys.P :
+                    tool == AnnotationTool.Highlighter ? Keys.H : tool == AnnotationTool.Step ? Keys.N : Keys.B;
+                item.Text = SR.T(toolKey);
+                item.ShortcutKeyDisplayString = IsAnnotationAliasAvailable(alias, map, globalKeys) ? WindowShortcutMap.ToDisplayText(alias) : "";
+                item.AccessibleName = item.Text;
+                item.AccessibleDescription = SR.T("Annotation." + tool + "Hint");
+                item.Checked = secondary && tool == _annotationTool;
+            }
+            var key = "Annotation." + _annotationSecondaryTool;
+            _annotationToolPickerButton.AccessibleName = SR.T("Annotation.ToolPicker") + ": " +
+                string.Format(SR.T(secondary ? "Annotation.ToolPickerSelected" : "Annotation.ToolPickerNotSelected"), SR.T(key));
+            _annotationToolPickerButton.AccessibleDescription = SR.T("Annotation.ToolPickerHint");
+            _annotationPaletteTips.SetToolTip(_annotationToolPickerButton, _annotationToolPickerButton.AccessibleName + "\n" +
+                _annotationToolPickerButton.AccessibleDescription);
+            _annotationToolPickerButton.Invalidate();
+        }
+
+        private void FocusCurrentAnnotationTool()
+        {
+            int i = (int)_annotationTool;
+            if (i >= 0 && i < _annotationToolButtons.Length) _annotationToolButtons[i].Focus();
+            else _annotationToolPickerButton?.Focus();
         }
 
         private void ApplyAnnotationPaletteLocalization()
         {
             if (_annotationPalette == null || _annotationPalette.IsDisposed) return;
+            _annotationPalette.SetUiDpi(_annotationPalette.UiDpi);
             Localizer.Apply(_annotationPalette);
             _annotationWidthInput.AccessibleName = SR.T("Annotation.Width");
             _annotationPaletteTips.SetToolTip(_annotationWidthInput, SR.T("Annotation.WidthHint"));
@@ -268,17 +444,24 @@ namespace Kiritori
                 var menuItem = item as ToolStripMenuItem;
                 if (menuItem != null && key == "More") menuItem.AccessibleDescription = SR.T("Annotation.Color.MoreHint");
             }
-            var keys = new[] { "Move", "Rectangle", "Arrow", "Text", "Step", "Mosaic" };
-            for (var i = 0; i < keys.Length; i++)
-                SetAnnotationControlDescription(_annotationToolButtons[i], "Annotation." + keys[i], "Annotation." + keys[i] + "Hint");
+            RefreshAnnotationToolShortcutHints();
+            UpdateAnnotationArrowPickerState();
             for (var i = 0; i < _annotationColorButtons.Length; i++)
                 SetAnnotationControlDescription(_annotationColorButtons[i], "Annotation.Color." + AnnotationColorKeys[i], null);
             SetAnnotationControlDescription(_annotationColorMenuButton, "Annotation.Color.More", "Annotation.Color.MoreHint");
             SetAnnotationControlDescription(_annotationUndoButton, "Annotation.Undo", "Annotation.UndoHint");
             SetAnnotationControlDescription(_annotationRedoButton, "Annotation.Redo", "Annotation.RedoHint");
-            SetAnnotationControlDescription(_annotationClearButton, "Annotation.Clear", "Annotation.ClearHint");
+            SetAnnotationControlDescription(_annotationClearButton, "Annotation.MoreActions", "Annotation.MoreActionsHint");
+            _annotationClearOverflowItem.Text = SR.T("Annotation.Clear");
+            _annotationClearOverflowItem.AccessibleName = _annotationClearOverflowItem.Text;
+            _annotationClearOverflowItem.AccessibleDescription = SR.T("Annotation.ClearHint");
+            _annotationCopyButton.Text = SR.T("Text.Copy");
+            _annotationSaveButton.Text = SR.T("Text.Save");
+            SetAnnotationControlDescription(_annotationCopyButton, "Text.Copy", "Annotation.CopyHint");
+            SetAnnotationControlDescription(_annotationSaveButton, "Text.Save", "Annotation.SaveHint");
             SetAnnotationControlDescription(_annotationDoneButton, "Annotation.Done", "Annotation.DoneHint");
             UpdateAnnotationMenuState();
+            _annotationPaletteLayoutDpi = 0;
             RepositionAnnotationPalette();
         }
 
@@ -289,8 +472,107 @@ namespace Kiritori
             _annotationPaletteTips.SetToolTip(control, control.AccessibleName + (hintKey == null ? "" : "\n" + control.AccessibleDescription));
         }
 
+        private AnnotationArrowStyle CurrentAnnotationArrowStyle()
+        {
+            var selected = GetSelectedAnnotation();
+            return selected != null && selected.Kind == AnnotationShapeKind.Arrow ? selected.ArrowStyle : _annotationArrowStyle;
+        }
+
+        private void UpdateAnnotationArrowPickerState()
+        {
+            if (_annotationArrowPickerButton == null) return;
+            var current = CurrentAnnotationArrowStyle();
+            _annotationArrowPickerButton.Selected = _annotationTool == AnnotationTool.Arrow || GetAnnotationStyleTool() == AnnotationTool.Arrow;
+            _annotationArrowPickerButton.AccessibleName = SR.T("Annotation.ArrowStyles") + ": " + SR.T("Annotation.Style." + current);
+            _annotationArrowPickerButton.AccessibleDescription = SR.T("Annotation.ArrowStylesHint");
+            _annotationPaletteTips.SetToolTip(_annotationArrowPickerButton,
+                _annotationArrowPickerButton.AccessibleName + "\n" + _annotationArrowPickerButton.AccessibleDescription);
+            _annotationArrowPickerButton.Invalidate();
+            _annotationToolButtons[(int)AnnotationTool.Arrow]?.Invalidate();
+        }
+
+        private void ClearAnnotationArrowPickerItems()
+        {
+            if (_annotationArrowPickerMenu != null)
+                while (_annotationArrowPickerMenu.Items.Count > 0) _annotationArrowPickerMenu.Items[0].Dispose();
+            foreach (var image in _annotationArrowMenuImages) image.Dispose();
+            _annotationArrowMenuImages.Clear();
+        }
+
+        private void DrawAnnotationArrowPreview(Graphics graphics, Rectangle bounds, AnnotationArrowStyle style, Color color)
+        {
+            // Use the same renderer as the actual shape, not a pictogram approximating the selected style.
+            float scale = Math.Min(bounds.Width / 58f, bounds.Height / 22f);
+            if (scale <= 0) return;
+            var state = graphics.Save();
+            try
+            {
+                graphics.TranslateTransform(bounds.X + (bounds.Width - 58 * scale) / 2f,
+                    bounds.Y + (bounds.Height - 22 * scale) / 2f);
+                graphics.ScaleTransform(scale, scale);
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                var shape = new AnnotationShape { Kind = AnnotationShapeKind.Arrow, ArrowStyle = style,
+                    Start = new Point(5, 15), End = new Point(53, 7), StrokeWidth = 2, StrokeColor = color };
+                DrawArrowAnnotationShape(graphics, shape, null, Size.Empty);
+            }
+            finally { graphics.Restore(state); }
+        }
+
+        private Bitmap CreateAnnotationArrowPreview(AnnotationArrowStyle style, Color color)
+        {
+            var scale = _annotationPalette.UiDpi / 96f;
+            var bitmap = new Bitmap(Math.Max(1, (int)Math.Round(58 * scale)), Math.Max(1, (int)Math.Round(22 * scale)));
+            try
+            {
+                using (var graphics = Graphics.FromImage(bitmap))
+                    DrawAnnotationArrowPreview(graphics, new Rectangle(Point.Empty, bitmap.Size), style, color);
+                return bitmap;
+            }
+            catch { bitmap.Dispose(); throw; }
+        }
+
+        private void ShowAnnotationArrowPicker()
+        {
+            ClearAnnotationArrowPickerItems();
+            ThemeColors.Refresh();
+            var current = CurrentAnnotationArrowStyle();
+            foreach (var style in ArrowPickerOrder)
+            {
+                var key = "Annotation.Style." + style;
+                var image = CreateAnnotationArrowPreview(style, SettingsPalette.Text);
+                _annotationArrowMenuImages.Add(image);
+                var item = new AnnotationIconMenuItem(style)
+                {
+                    Text = SR.T(key), Image = image, Name = key, AccessibleName = SR.T(key), Checked = style == current,
+                    ImageScaling = ToolStripItemImageScaling.None
+                };
+                item.Click += (s, e) => ChooseAnnotationArrowStyle(style);
+                _annotationArrowPickerMenu.Items.Add(item);
+            }
+            // Anchor the dropdown to the complete arrow control rather than the old style row.
+            _annotationArrowPickerMenu.Show(_annotationArrowPickerButton,
+                new Point(-_annotationToolButtons[(int)AnnotationTool.Arrow].Width, _annotationArrowPickerButton.Height));
+        }
+
+        private void ChooseAnnotationArrowStyle(AnnotationArrowStyle style)
+        {
+            if (!CommitInlineText()) return;
+            var selected = GetSelectedAnnotation();
+            if (selected == null || selected.Kind != AnnotationShapeKind.Arrow)
+            {
+                if (_annotationTool != AnnotationTool.Arrow) SetAnnotationTool(AnnotationTool.Arrow);
+            }
+            SetAnnotationArrowStyle(style);
+            RememberAnnotationArrowStyle(style);
+        }
+
         private void ShowAnnotationStyleMenu()
         {
+            if (GetAnnotationStyleTool() == AnnotationTool.Arrow)
+            {
+                ShowAnnotationArrowPicker();
+                return;
+            }
             while (_annotationStyleMenu.Items.Count > 0) _annotationStyleMenu.Items[0].Dispose();
             var selected = GetSelectedAnnotation();
             var tool = GetAnnotationStyleTool();
@@ -298,42 +580,44 @@ namespace Kiritori
             {
                 var background = selected == null ? _annotationTextBackground : selected.TextBackground;
                 var outlineColor = selected == null ? _annotationTextOutlineColor : selected.TextOutlineColor;
-                AddAnnotationStyleItem("TextOutline", !background, () => SetAnnotationTextBackground(false));
-                AddAnnotationStyleItem("TextOutlineBlack", outlineColor != Color.White, () => SetAnnotationTextOutlineColor(Color.Black));
-                AddAnnotationStyleItem("TextOutlineWhite", outlineColor == Color.White, () => SetAnnotationTextOutlineColor(Color.White));
-                AddAnnotationStyleItem("TextBackground", background, () => SetAnnotationTextBackground(true));
-                if (selected != null) AddAnnotationStyleItem("EditText", false, EditSelectedAnnotationText);
+                AddAnnotationStyleItem("TextOutline", UiIconKind.TextOutline, !background, () => SetAnnotationTextBackground(false));
+                AddAnnotationStyleItem("TextOutlineBlack", UiIconKind.TextOutline, outlineColor != Color.White, () => SetAnnotationTextOutlineColor(Color.Black), Color.Black);
+                AddAnnotationStyleItem("TextOutlineWhite", UiIconKind.TextOutline, outlineColor == Color.White, () => SetAnnotationTextOutlineColor(Color.White), Color.White);
+                AddAnnotationStyleItem("TextBackground", UiIconKind.TextBackground, background, () => SetAnnotationTextBackground(true));
+                if (selected != null) AddAnnotationStyleItem("EditText", UiIconKind.Text, false, EditSelectedAnnotationText);
                 _annotationStyleMenu.Show(_annotationStyleButton, new Point(0, _annotationStyleButton.Height));
                 return;
             }
             if (tool == AnnotationTool.Mosaic)
             {
                 var block = selected == null ? _annotationMosaicBlockSize : selected.MosaicBlockSize;
-                AddAnnotationStyleItem("MosaicWeak", block == 8, () => SetAnnotationMosaicBlockSize(8));
-                AddAnnotationStyleItem("MosaicMedium", block == 16, () => SetAnnotationMosaicBlockSize(16));
-                AddAnnotationStyleItem("MosaicStrong", block == 24, () => SetAnnotationMosaicBlockSize(24));
+                AddAnnotationStyleItem("MosaicWeak", UiIconKind.MosaicFine, block == 8, () => SetAnnotationMosaicBlockSize(8));
+                AddAnnotationStyleItem("MosaicMedium", UiIconKind.MosaicMedium, block == 16, () => SetAnnotationMosaicBlockSize(16));
+                AddAnnotationStyleItem("MosaicStrong", UiIconKind.MosaicCoarse, block == 24, () => SetAnnotationMosaicBlockSize(24));
                 _annotationStyleMenu.Show(_annotationStyleButton, new Point(0, _annotationStyleButton.Height));
                 return;
             }
-            var keys = tool == AnnotationTool.Rectangle ? new[] { "Filled", "Outline" } : new[] { "Single", "Double", "Line", "Tapered" };
-            var current = tool == AnnotationTool.Rectangle ? (int)(selected == null ? _annotationRectangleStyle : selected.RectangleStyle) : (int)(selected == null ? _annotationArrowStyle : selected.ArrowStyle);
+            var shapeStyle = tool == AnnotationTool.Rectangle || tool == AnnotationTool.Ellipse;
+            var keys = new[] { "Filled", "Outline" };
+            if (!shapeStyle) return;
+            var current = (int)(selected == null ? _annotationRectangleStyle : selected.RectangleStyle);
             for (var i = 0; i < keys.Length; i++)
             {
                 var index = i;
-                var item = new ToolStripMenuItem(SR.T("Annotation.Style." + keys[i])) { Checked = i == current };
+                var item = new AnnotationIconMenuItem(GetAnnotationShapeGlyph(tool, (AnnotationRectangleStyle)i))
+                { Text = SR.T("Annotation.Style." + keys[i]), Checked = i == current };
                 item.Click += (s, e) =>
                 {
-                    if (tool == AnnotationTool.Rectangle) SetAnnotationRectangleStyle((AnnotationRectangleStyle)index);
-                    else SetAnnotationArrowStyle((AnnotationArrowStyle)index);
+                    SetAnnotationRectangleStyle((AnnotationRectangleStyle)index);
                 };
                 _annotationStyleMenu.Items.Add(item);
             }
             _annotationStyleMenu.Show(_annotationStyleButton, new Point(0, _annotationStyleButton.Height));
         }
 
-        private void AddAnnotationStyleItem(string key, bool selected, Action action)
+        private void AddAnnotationStyleItem(string key, UiIconKind glyph, bool selected, Action action, Color? badge = null)
         {
-            var item = new ToolStripMenuItem(SR.T("Annotation.Style." + key)) { Checked = selected };
+            var item = new AnnotationIconMenuItem(glyph, badge) { Text = SR.T("Annotation.Style." + key), Checked = selected };
             item.Click += (s, e) => action();
             _annotationStyleMenu.Items.Add(item);
         }
@@ -348,6 +632,9 @@ namespace Kiritori
                 case AnnotationShapeKind.Text: return AnnotationTool.Text;
                 case AnnotationShapeKind.Step: return AnnotationTool.Step;
                 case AnnotationShapeKind.Mosaic: return AnnotationTool.Mosaic;
+                case AnnotationShapeKind.Ellipse: return AnnotationTool.Ellipse;
+                case AnnotationShapeKind.Pen: return AnnotationTool.Pen;
+                case AnnotationShapeKind.Highlighter: return AnnotationTool.Highlighter;
                 default: return AnnotationTool.Arrow;
             }
         }
@@ -360,22 +647,26 @@ namespace Kiritori
             {
                 for (var i = 0; i < _annotationToolButtons.Length; i++)
                     SetAnnotationChoiceState(_annotationToolButtons[i], i == (int)_annotationTool);
+                UpdateAnnotationToolPickerState();
+                UpdateAnnotationArrowPickerState();
                 var selected = GetSelectedAnnotation();
                 var color = selected == null ? _annotationStrokeColor : selected.StrokeColor;
                 for (var i = 0; i < _annotationColorButtons.Length; i++)
                     SetAnnotationChoiceState(_annotationColorButtons[i], color.ToArgb() == AnnotationColors[i].ToArgb());
                 var tool = GetAnnotationStyleTool();
                 var enabled = tool != AnnotationTool.Move;
-                _annotationStyleButton.Enabled = enabled && tool != AnnotationTool.Step;
-                var style = tool == AnnotationTool.Rectangle
+                _annotationStyleButton.Visible = tool != AnnotationTool.Arrow;
+                _annotationStyleButton.Enabled = enabled && tool != AnnotationTool.Arrow && tool != AnnotationTool.Step && tool != AnnotationTool.Pen && tool != AnnotationTool.Highlighter;
+                var style = tool == AnnotationTool.Rectangle || tool == AnnotationTool.Ellipse
                     ? (selected == null ? _annotationRectangleStyle : selected.RectangleStyle).ToString()
                     : tool == AnnotationTool.Arrow ? (selected == null ? _annotationArrowStyle : selected.ArrowStyle).ToString()
                     : tool == AnnotationTool.Text ? ((selected == null ? _annotationTextBackground : selected.TextBackground) ? "TextBackground" : "TextOutline")
                     : tool == AnnotationTool.Mosaic ? ((selected == null ? _annotationMosaicBlockSize : selected.MosaicBlockSize) == 8 ? "MosaicWeak" : (selected == null ? _annotationMosaicBlockSize : selected.MosaicBlockSize) == 24 ? "MosaicStrong" : "MosaicMedium") : "Single";
-                _annotationStyleButton.AccessibleName = SR.T("Annotation.Style") + ": " + SR.T("Annotation.Style." + style);
+                _annotationStyleButton.AccessibleName = _annotationStyleButton.Enabled ? SR.T("Annotation.Style") + ": " + SR.T("Annotation.Style." + style) : SR.T("Annotation.Style");
                 _annotationPaletteTips.SetToolTip(_annotationStyleButton, _annotationStyleButton.AccessibleName + " ▾");
                 _annotationStyleButton.Invalidate();
                 var fontTool = tool == AnnotationTool.Text || tool == AnnotationTool.Step;
+                _annotationWidthFrame.Enabled = enabled && tool != AnnotationTool.Mosaic;
                 _annotationWidthInput.Enabled = enabled && tool != AnnotationTool.Mosaic;
                 foreach (var button in _annotationColorButtons) button.Enabled = enabled && tool != AnnotationTool.Mosaic;
                 _annotationColorMenuButton.Enabled = enabled && tool != AnnotationTool.Mosaic;
@@ -387,11 +678,12 @@ namespace Kiritori
                 _annotationPaletteTips.SetToolTip(_annotationWidthInput, SR.T(fontTool ? "Annotation.FontSize" : "Annotation.WidthHint"));
                 var width = fontTool ? (selected == null ? _annotationFontSize : selected.FontSize) : selected == null ? _annotationStrokeWidth : selected.StrokeWidth;
                 _annotationWidthInput.Value = Math.Max(_annotationWidthInput.Minimum, Math.Min(_annotationWidthInput.Maximum, width));
+                _annotationWidthFrame.Invalidate();
                 _annotationUndoButton.Enabled = CanUndoAnnotations;
                 _annotationRedoButton.Enabled = CanRedoAnnotations;
                 if (_annotationUndoMenuItem != null) _annotationUndoMenuItem.Enabled = CanUndoAnnotations;
                 if (_annotationRedoMenuItem != null) _annotationRedoMenuItem.Enabled = CanRedoAnnotations;
-                _annotationClearButton.Enabled = _annotations.Count > 0;
+                _annotationClearOverflowItem.Enabled = _annotations.Count > 0;
                 var hintKey = selected != null ? "Annotation.SelectedHint" : tool == AnnotationTool.Move ? "Annotation.MoveHint" : "Annotation.DrawHint";
                 _annotationPalette.AccessibleDescription = string.Format(SR.T("Annotation.Status"), _annotations.Count, SR.T(hintKey));
             }
@@ -400,10 +692,8 @@ namespace Kiritori
 
         private static void SetAnnotationChoiceState(RadioButton button, bool selected)
         {
-            button.Checked = selected;
-            button.ForeColor = selected ? SystemColors.HighlightText : SystemColors.ControlText;
-            button.BackColor = selected ? SystemColors.Highlight : SystemColors.ControlLightLight;
-            button.FlatAppearance.BorderColor = selected ? SystemColors.Highlight : SystemColors.ControlDark;
+            if (button.Checked != selected) button.Checked = selected;
+            button.Invalidate();
         }
 
         private void SetAnnotationPaletteVisible(bool visible)
@@ -415,7 +705,16 @@ namespace Kiritori
                 return;
             }
             RepositionAnnotationPalette();
-            if (!_annotationPalette.Visible) _annotationPalette.Show(this);
+            if (!_annotationPalette.Visible)
+            {
+                ThemeColors.Refresh();
+                _annotationPalette.BackColor = SettingsPalette.Canvas;
+                _annotationPalette.ForeColor = SettingsPalette.Text;
+                _annotationWidthFrame?.RefreshColors();
+                _annotationPalette.Show(this);
+                _annotationPaletteLayoutDpi = 0;
+                _annotationPalette.Invalidate(true);
+            }
             // Showing on another DPI monitor can change the final non-client size.
             RepositionAnnotationPalette();
         }
@@ -428,6 +727,10 @@ namespace Kiritori
 
         private void FinishAnnotationsFromPalette()
         {
+            // Commit pending native spinner text while the selected annotation
+            // still exists. Hiding first can validate against default tool state.
+            if (_annotationWidthInput is PaletteWidthInput input && input.ContainsFocus)
+                input.CommitPendingEdit();
             ExitAnnotationMode();
             if (Visible && !IsDisposed) Activate();
         }
@@ -445,63 +748,125 @@ namespace Kiritori
         {
             if (_annotationPalette == null || _annotationPalette.IsDisposed) return;
             var area = Screen.FromRectangle(Bounds).WorkingArea;
-            // .NET Framework may report DeviceDpi=96 even with a per-monitor
-            // manifest. Scale this small window explicitly from the native owner DPI.
-            _annotationPalette.SetUiDpi(IsHandleCreated ? GetAnnotationWindowDpi(Handle) : 96);
-            var scale = _annotationPalette.UiDpi / 96f;
-            Func<int, int> px = value => Math.Max(1, (int)Math.Round(value * scale));
-            var border = new Size(_annotationPalette.Width - _annotationPalette.ClientSize.Width, _annotationPalette.Height - _annotationPalette.ClientSize.Height);
-            var availableWidth = Math.Max(px(200), area.Width - border.Width - px(16));
-            var width = Math.Min(px(570), availableWidth);
+            int dpi = IsHandleCreated ? GetAnnotationWindowDpi(Handle) : 96;
+            LayoutAnnotationPaletteForArea(area.Size, dpi);
+        }
+
+        private void LayoutAnnotationPaletteForArea(Size area, int dpi)
+        {
+            if (_annotationPaletteLayoutDpi == dpi && _annotationPaletteLayoutArea == area) return;
+            _annotationPaletteLayoutDpi = dpi;
+            _annotationPaletteLayoutArea = area;
+            _annotationPalette.SetUiDpi(dpi);
+            var scale = dpi / 96f;
+            int px(int value) => Math.Max(1, (int)Math.Round(value * scale));
+            int inset = px(8), rowHeight = px(34);
+            int availableWidth = Math.Max(px(100), area.Width - px(12));
             _annotationPalette.SuspendLayout();
-            _annotationPalette.AutoScroll = false;
-            _annotationPalette.AutoScrollMinSize = Size.Empty;
-            _annotationPalette.AutoScrollPosition = Point.Empty;
-            var toolbar = _annotationPaletteRows[0];
-            toolbar.SuspendLayout();
-            toolbar.SetBounds(px(8), px(7), width - px(16), px(30));
-            foreach (Control control in toolbar.Controls)
+            try
             {
-                control.Margin = new Padding(0, 0, px(2), 0);
-                var group = control as FlowLayoutPanel;
-                if (group != null)
+                _annotationPalette.AutoScroll = false;
+                _annotationPalette.AutoScrollMinSize = Size.Empty;
+                _annotationPalette.AutoScrollPosition = Point.Empty;
+                _annotationPalette.AutoScroll = false;
+                _annotationPalette.HorizontalScroll.Visible = false;
+                _annotationPalette.VerticalScroll.Visible = false;
+                int preferred = 0;
+                foreach (var row in _annotationPaletteRows)
                 {
-                    var tools = group.Controls[0] == _annotationToolButtons[0];
-                    foreach (Control button in group.Controls)
+                    row.SuspendLayout();
+                    int rowWidth = 0;
+                    foreach (Control control in row.Controls)
                     {
-                        var buttonWidth = button == _annotationColorMenuButton ? 24 : tools ? 30 : 20;
-                        button.Size = new Size(px(buttonWidth), px(30));
-                        button.Margin = new Padding(0, 0, px(2), 0);
+                        int logicalWidth = control == _annotationToolPickerButton ? 46
+                            : control == _annotationArrowPickerButton ? 26
+                            : control == _annotationColorMenuButton ? 38
+                            : control == _annotationStyleButton ? 48
+                            : control == _annotationWidthFrame ? 102
+                            : control == _annotationDoneButton ? 40
+                            : control == _annotationClearButton ? 32
+                            : control == _annotationCopyButton || control == _annotationSaveButton ? 64
+                            : control is PaletteChoice choice && choice.Swatch ? 30
+                            : control is Button || control is RadioButton ? 34 : 8;
+                        int width = control == _annotationTopSpacer ? 1 : px(logicalWidth);
+                        if (control == _annotationCopyButton || control == _annotationSaveButton)
+                            width = Math.Max(width, TextRenderer.MeasureText(control.Text, _annotationPalette.Font,
+                                Size.Empty, TextFormatFlags.NoPadding).Width + px(34));
+                        if (control != _annotationTopSpacer) width = Math.Min(width, Math.Max(px(30), availableWidth - inset * 2));
+                        control.Size = new Size(width, rowHeight);
+                        int top = control == _annotationWidthInput ? Math.Max(0, (rowHeight - control.Height) / 2) : 0;
+                        int bottom = control == _annotationWidthInput ? Math.Max(0, rowHeight - control.Height - top) : 0;
+                        control.Margin = control == _annotationTopSpacer ? Padding.Empty :
+                            new Padding(0, top, control == _annotationToolButtons[(int)AnnotationTool.Arrow] ? 0 : px(2), bottom);
+                        rowWidth += control.Width + control.Margin.Horizontal;
                     }
-                    var groupWidth = 0;
-                    foreach (Control button in group.Controls) groupWidth += button.Width + button.Margin.Horizontal;
-                    group.Size = new Size(groupWidth, px(30));
+                    preferred = Math.Max(preferred, rowWidth);
+                }
+                int clientWidth = Math.Min(availableWidth, preferred + inset * 2);
+                int innerWidth = Math.Max(1, clientWidth - inset * 2);
+                int measureHeight()
+                {
+                    int total = inset;
+                    foreach (var row in _annotationPaletteRows)
+                    {
+                        int used = 0, lines = 1;
+                        foreach (Control child in row.Controls)
+                        {
+                            int extent = child.Width + child.Margin.Horizontal;
+                            if (used > 0 && used + extent > innerWidth) { lines++; used = 0; }
+                            used += extent;
+                        }
+                        total += rowHeight * lines + px(5);
+                    }
+                    return total - px(5) + inset;
+                }
+                int heightLimit = Math.Max(px(44), area.Height - px(12));
+                if (measureHeight() > heightLimit)
+                {
+                    // WinForms consumes client width when its vertical scrollbar appears.
+                    // Reserve it before wrapping so no horizontal scrollbar or clipped action is needed.
+                    innerWidth = Math.Max(1, innerWidth - Math.Max(SystemInformation.VerticalScrollBarWidth, px(18)));
+                    foreach (var row in _annotationPaletteRows)
+                        foreach (Control child in row.Controls)
+                            child.Width = Math.Min(child.Width, Math.Max(1, innerWidth - child.Margin.Horizontal));
+                }
+                int toolsWidth = 0;
+                foreach (Control child in _annotationPaletteRows[0].Controls) toolsWidth += child.Width + child.Margin.Horizontal;
+                if (innerWidth > toolsWidth) _annotationTopSpacer.Width += innerWidth - toolsWidth;
+                int y = inset;
+                foreach (var row in _annotationPaletteRows)
+                {
+                    int used = 0, lines = 1;
+                    foreach (Control child in row.Controls)
+                    {
+                        int extent = child.Width + child.Margin.Horizontal;
+                        if (used > 0 && used + extent > innerWidth) { lines++; used = 0; }
+                        used += extent;
+                    }
+                    row.SetBounds(inset, y, innerWidth, rowHeight * lines);
+                    row.ResumeLayout(true);
+                    y += row.Height + px(5);
+                }
+                int contentHeight = y - px(5) + inset;
+                int visibleHeight = Math.Min(contentHeight, heightLimit);
+                _annotationPalette.SetPhysicalClientSize(new Size(clientWidth, visibleHeight));
+                if (visibleHeight < contentHeight)
+                {
+                    _annotationPalette.AutoScrollMinSize = new Size(0, contentHeight);
+                    _annotationPalette.AutoScroll = true;
                 }
                 else
                 {
-                    var logicalWidth = control == _annotationStyleButton ? 32 : control == _annotationWidthInput ? 40
-                        : control == _annotationDoneButton ? 34 : control is Button ? 30 : 8;
-                    control.Size = new Size(px(logicalWidth), px(30));
-                    if (control == _annotationWidthInput) control.Margin = new Padding(0, px(4), px(2), 0);
+                    _annotationPalette.AutoScroll = false;
+                    _annotationPalette.HorizontalScroll.Visible = false;
+                    _annotationPalette.VerticalScroll.Visible = false;
+                    // Borderless outer dimensions equal the client when scrollbars are absent.
+                    // Direct Size also avoids a stale WinForms scrollbar-width adjustment.
+                    _annotationPalette.Size = new Size(clientWidth, visibleHeight);
                 }
+                _annotationPalette.Invalidate();
             }
-            var preferredWidth = px(16);
-            foreach (Control control in toolbar.Controls) preferredWidth += control.Width + control.Margin.Horizontal;
-            width = Math.Min(preferredWidth, availableWidth);
-            toolbar.Width = width - px(16);
-            toolbar.ResumeLayout(true);
-            toolbar.Height = toolbar.GetPreferredSize(new Size(toolbar.Width, 0)).Height;
-            var contentHeight = toolbar.Height + px(14);
-            var visibleHeight = Math.Min(contentHeight, Math.Max(px(44), area.Height - border.Height - px(16)));
-            _annotationPalette.SetPhysicalClientSize(new Size(width, visibleHeight));
-            // A normal toolbar needs no scrolling. Enable it only when an unusually
-            // small work area cannot accommodate even the wrapped toolbar vertically.
-            if (visibleHeight < contentHeight)
-            {
-                _annotationPalette.AutoScrollMinSize = new Size(0, contentHeight);
-                _annotationPalette.AutoScroll = true;
-            }
-            _annotationPalette.ResumeLayout(true);
+            finally { _annotationPalette.ResumeLayout(true); }
         }
 
         private void RepositionAnnotationPalette()
@@ -513,7 +878,8 @@ namespace Kiritori
                 LayoutAnnotationPalette();
                 var area = Screen.FromRectangle(Bounds).WorkingArea;
                 var gap = Math.Max(6, _annotationPalette.UiDpi / 12);
-                _annotationPalette.Location = GetAnnotationPaletteLocation(Bounds, _annotationPalette.Size, area, gap);
+                var location = GetAnnotationPaletteLocation(Bounds, _annotationPalette.Size, area, gap);
+                if (_annotationPalette.Location != location) _annotationPalette.Location = location;
             }
             finally { _positioningAnnotationPalette = false; }
         }
@@ -545,15 +911,17 @@ namespace Kiritori
 
         private void DisposeAnnotationPalette()
         {
-            lock (AnnotationSvgLock)
-            {
-                foreach (var bitmap in _annotationSvgBitmaps.Values) bitmap.Dispose();
-                _annotationSvgBitmaps.Clear();
-            }
+            ClearAnnotationArrowPickerItems();
+            _annotationArrowPickerMenu?.Dispose();
+            _annotationArrowPickerMenu = null;
             _annotationStyleMenu?.Dispose();
             _annotationStyleMenu = null;
             _annotationColorMenu?.Dispose();
             _annotationColorMenu = null;
+            _annotationToolPickerMenu?.Dispose();
+            _annotationToolPickerMenu = null;
+            _annotationOverflowMenu?.Dispose();
+            _annotationOverflowMenu = null;
             foreach (var swatch in _annotationColorSwatches) swatch.Dispose();
             _annotationColorSwatches.Clear();
             _annotationPaletteTips?.Dispose();
@@ -562,101 +930,166 @@ namespace Kiritori
             _annotationPalette = null;
         }
 
-        private void DrawAnnotationGlyph(Graphics graphics, Rectangle bounds, string glyph, Color color, int dpi)
+        private static UiIconKind GetAnnotationToolGlyph(AnnotationTool tool)
         {
-            if (glyph == "Undo" || glyph == "Redo" || glyph == "Text" || glyph == "Step" || glyph == "Mosaic")
+            switch (tool)
             {
-                DrawAnnotationSvg(graphics, bounds, color, dpi, glyph);
-                return;
-            }
-
-            var state = graphics.Save();
-            var scale = dpi / 96f;
-            graphics.TranslateTransform(bounds.Left + bounds.Width / 2f - 9 * scale, bounds.Top + bounds.Height / 2f - 9 * scale);
-            graphics.ScaleTransform(scale, scale);
-            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var pen = new Pen(color, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-            using (var brush = new SolidBrush(color))
-            {
-                switch (glyph)
-                {
-                    case "Move":
-                        graphics.DrawLine(pen, 2, 9, 16, 9); graphics.DrawLine(pen, 9, 2, 9, 16);
-                        graphics.DrawLines(pen, new[] { new Point(5, 6), new Point(2, 9), new Point(5, 12) });
-                        graphics.DrawLines(pen, new[] { new Point(13, 6), new Point(16, 9), new Point(13, 12) });
-                        graphics.DrawLines(pen, new[] { new Point(6, 5), new Point(9, 2), new Point(12, 5) });
-                        graphics.DrawLines(pen, new[] { new Point(6, 13), new Point(9, 16), new Point(12, 13) });
-                        break;
-                    case "Rectangle": case "Outline": case "Filled":
-                        if (glyph == "Filled")
-                            using (var fill = new SolidBrush(Color.FromArgb(65, color))) graphics.FillRectangle(fill, 2, 3, 14, 12);
-                        graphics.DrawRectangle(pen, 2, 3, 14, 12);
-                        break;
-                    case "Clear":
-                        graphics.DrawLine(pen, 3, 4, 15, 4);
-                        graphics.DrawLines(pen, new[] { new Point(6, 4), new Point(6, 2), new Point(12, 2), new Point(12, 4) });
-                        graphics.DrawLines(pen, new[] { new Point(4, 6), new Point(5, 16), new Point(13, 16), new Point(14, 6) });
-                        graphics.DrawLine(pen, 7, 7, 7, 13); graphics.DrawLine(pen, 11, 7, 11, 13);
-                        break;
-                    case "Done":
-                        graphics.DrawLines(pen, new[] { new Point(3, 9), new Point(7, 13), new Point(15, 5) });
-                        break;
-                    case "Tapered":
-                        graphics.FillPolygon(brush, new[] { new Point(2, 16), new Point(9, 6), new Point(6, 5), new Point(16, 2), new Point(13, 12), new Point(12, 9) });
-                        break;
-                    default:
-                        graphics.DrawLine(pen, 3, 15, 15, 3);
-                        if (glyph != "Line") graphics.DrawLines(pen, new[] { new Point(7, 3), new Point(15, 3), new Point(15, 11) });
-                        if (glyph == "Double") graphics.DrawLines(pen, new[] { new Point(3, 7), new Point(3, 15), new Point(11, 15) });
-                        break;
-                }
-            }
-            graphics.Restore(state);
-        }
-
-        private static SvgDocument LoadAnnotationSvg(string glyph)
-        {
-            var resource = glyph == "Undo" ? "undo_2_svg" : glyph == "Redo" ? "redo_2_svg" : glyph == "Text" ? "type_svg" : glyph == "Step" ? "list_ordered_svg" : "grid_2x2_svg";
-            var markup = Properties.Resources.ResourceManager.GetString(resource);
-            if (string.IsNullOrEmpty(markup)) throw new FileNotFoundException("Embedded annotation SVG resource was not found.");
-            using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(markup)))
-            {
-                return SvgDocument.Open<SvgDocument>(stream);
+                case AnnotationTool.Move: return UiIconKind.Move;
+                case AnnotationTool.Rectangle: return UiIconKind.Rectangle;
+                case AnnotationTool.Arrow: return UiIconKind.Arrow;
+                case AnnotationTool.Text: return UiIconKind.Text;
+                case AnnotationTool.Step: return UiIconKind.Step;
+                case AnnotationTool.Mosaic: return UiIconKind.Mosaic;
+                case AnnotationTool.Ellipse: return UiIconKind.Ellipse;
+                case AnnotationTool.Pen: return UiIconKind.Pen;
+                case AnnotationTool.Highlighter: return UiIconKind.Highlighter;
+                default: throw new ArgumentOutOfRangeException(nameof(tool));
             }
         }
 
-        private void DrawAnnotationSvg(Graphics graphics, Rectangle bounds, Color color, int dpi, string glyph)
+        private static UiIconKind GetAnnotationArrowGlyph(AnnotationArrowStyle style)
         {
-            var pixelSize = Math.Max(1, (int)Math.Round(18f * dpi / 96f));
-            var cacheKey = glyph + ":" + color.ToArgb().ToString("X8") + ":" + pixelSize;
-            Bitmap bitmap;
-            lock (AnnotationSvgLock)
+            switch (style)
             {
-                if (!_annotationSvgBitmaps.TryGetValue(cacheKey, out bitmap))
+                case AnnotationArrowStyle.Double: return UiIconKind.ArrowDouble;
+                case AnnotationArrowStyle.Line: return UiIconKind.ArrowLine;
+                case AnnotationArrowStyle.Tapered: return UiIconKind.ArrowTapered;
+                case AnnotationArrowStyle.Block: return UiIconKind.ArrowBlock;
+                default: return UiIconKind.Arrow;
+            }
+        }
+
+        private static UiIconKind GetAnnotationShapeGlyph(AnnotationTool tool, AnnotationRectangleStyle style)
+        {
+            if (tool == AnnotationTool.Ellipse)
+                return style == AnnotationRectangleStyle.Filled ? UiIconKind.EllipseFilled : UiIconKind.Ellipse;
+            return style == AnnotationRectangleStyle.Filled ? UiIconKind.RectangleFilled : UiIconKind.Rectangle;
+        }
+
+        private UiIconKind GetCurrentAnnotationStyleGlyph()
+        {
+            var selected = GetSelectedAnnotation();
+            var tool = GetAnnotationStyleTool();
+            if (tool == AnnotationTool.Rectangle || tool == AnnotationTool.Ellipse)
+                return GetAnnotationShapeGlyph(tool, selected == null ? _annotationRectangleStyle : selected.RectangleStyle);
+            if (tool == AnnotationTool.Text)
+                return (selected == null ? _annotationTextBackground : selected.TextBackground)
+                    ? UiIconKind.TextBackground : UiIconKind.TextOutline;
+            if (tool == AnnotationTool.Mosaic)
+            {
+                var block = selected == null ? _annotationMosaicBlockSize : selected.MosaicBlockSize;
+                return block == 8 ? UiIconKind.MosaicFine : block == 24 ? UiIconKind.MosaicCoarse : UiIconKind.MosaicMedium;
+            }
+            if (tool == AnnotationTool.Arrow) return GetAnnotationArrowGlyph(CurrentAnnotationArrowStyle());
+            return GetAnnotationToolGlyph(tool);
+        }
+
+        private static void DrawAnnotationGlyph(Graphics graphics, Rectangle bounds, UiIconKind glyph, Color color, int dpi)
+            => UiIcon.Draw(graphics, bounds, glyph, color, Math.Max(1, (int)Math.Round(18f * dpi / 96f)));
+
+        private void PrepareAnnotationMenu(ContextMenuStrip menu)
+        {
+            ThemeColors.Refresh();
+            ThemeColors.ApplyMenu(menu);
+            int size = Math.Max(1, (int)Math.Round(18f * _annotationPalette.UiDpi / 96f));
+            foreach (var item in menu.Items.OfType<AnnotationIconMenuItem>())
+            {
+                if (item.Glyph.HasValue)
+                    item.RefreshPreview(size, SettingsPalette.Text);
+            }
+            if (menu == _annotationColorMenu) RefreshAnnotationColorMenuImages(size);
+            if (SystemInformation.HighContrast)
+                menu.Renderer = new AnnotationHighContrastMenuRenderer(this);
+        }
+
+        // Keep preview ownership on dynamic style/tool items, with no long-lived
+        // icon cache. Check and image margins remain separate so a checked item
+        // retains its shape preview. Arrow images retain their existing owner.
+        private sealed class AnnotationIconMenuItem : ToolStripMenuItem
+        {
+            internal UiIconKind? Glyph { get; }
+            internal Color? Badge { get; }
+            internal AnnotationArrowStyle? ArrowStyle { get; }
+            private Bitmap _preview;
+
+            internal AnnotationIconMenuItem(UiIconKind glyph, Color? badge = null)
+            {
+                Glyph = glyph;
+                Badge = badge;
+                ImageScaling = ToolStripItemImageScaling.None;
+            }
+
+            internal AnnotationIconMenuItem(AnnotationArrowStyle style) { ArrowStyle = style; }
+
+            internal void DrawGlyph(Graphics graphics, Rectangle bounds, Color color)
+            {
+                int size = Math.Min(bounds.Width, bounds.Height);
+                if (!Glyph.HasValue || size <= 0) return;
+                UiIcon.Draw(graphics, bounds, Glyph.Value, color, size);
+                if (Badge.HasValue)
                 {
-                    if (_annotationSvgBitmaps.Count >= 16)
+                    int diameter = Math.Max(4, size / 3);
+                    var rect = new Rectangle(bounds.Right - diameter, bounds.Bottom - diameter, diameter - 1, diameter - 1);
+                    var state = graphics.Save();
+                    try
                     {
-                        foreach (var cached in _annotationSvgBitmaps.Values) cached.Dispose();
-                        _annotationSvgBitmaps.Clear();
+                        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                        using (var brush = new SolidBrush(Badge.Value))
+                        using (var pen = new Pen(color))
+                        {
+                            graphics.FillEllipse(brush, rect);
+                            graphics.DrawEllipse(pen, rect);
+                        }
                     }
-                    // SVG.NET resolves inherited currentColor while rendering. Use
-                    // a fresh document for each cached color to avoid stale paint.
-                    var svg = LoadAnnotationSvg(glyph);
-                    svg.Color = new SvgColourServer(color);
-                    bitmap = svg.Draw(pixelSize, pixelSize);
-                    _annotationSvgBitmaps.Add(cacheKey, bitmap);
+                    finally { graphics.Restore(state); }
                 }
             }
-            var state = graphics.Save();
-            try
+
+            internal void RefreshPreview(int size, Color color)
             {
-                graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
-                graphics.PixelOffsetMode = PixelOffsetMode.Half;
-                graphics.DrawImageUnscaled(bitmap,
-                    bounds.Left + (bounds.Width - pixelSize) / 2,
-                    bounds.Top + (bounds.Height - pixelSize) / 2);
+                var bitmap = new Bitmap(size, size);
+                try
+                {
+                    using (var graphics = Graphics.FromImage(bitmap))
+                        DrawGlyph(graphics, new Rectangle(Point.Empty, bitmap.Size), color);
+                    Image = bitmap;
+                }
+                catch { bitmap.Dispose(); throw; }
+                var old = _preview;
+                _preview = bitmap;
+                old?.Dispose();
             }
-            finally { graphics.Restore(state); }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && _preview != null)
+                {
+                    Image = null;
+                    _preview.Dispose();
+                    _preview = null;
+                }
+                base.Dispose(disposing);
+            }
+        }
+
+        // ToolStrip images otherwise keep the pre-rendered normal foreground
+        // when the system highlights the row. Repaint only our monochrome
+        // vector previews in the current selection color; never invert color swatches.
+        private sealed class AnnotationHighContrastMenuRenderer : ToolStripSystemRenderer
+        {
+            private readonly SnapWindow _owner;
+            internal AnnotationHighContrastMenuRenderer(SnapWindow owner) { _owner = owner; }
+
+            protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
+            {
+                var item = e.Item as AnnotationIconMenuItem;
+                if (item == null) { base.OnRenderItemImage(e); return; }
+                var color = !item.Enabled ? SystemColors.GrayText :
+                    item.Selected ? SystemColors.HighlightText : SystemColors.WindowText;
+                if (item.ArrowStyle.HasValue)
+                    _owner.DrawAnnotationArrowPreview(e.Graphics, e.ImageRectangle, item.ArrowStyle.Value, color);
+                else item.DrawGlyph(e.Graphics, e.ImageRectangle, color);
+            }
         }
 
         [DllImport("user32.dll", EntryPoint = "GetDpiForWindow")]
@@ -676,26 +1109,54 @@ namespace Kiritori
                 AccessibleName = SR.T("Annotation.Color." + key),
                 AccessibleRole = AccessibleRole.MenuItem,
                 Tag = color,
-                Image = CreateAnnotationColorSwatch(color)
+                ImageScaling = ToolStripItemImageScaling.None,
+                Image = CreateAnnotationColorSwatch(color, 18)
             };
+            _annotationColorSwatches.Add((Bitmap)item.Image);
             item.Click += (s, e) => SetAnnotationColor(color, CreateFillColorFromStroke(color));
             _annotationColorMenu.Items.Add(item);
         }
 
-        private Bitmap CreateAnnotationColorSwatch(Color color)
+        private Bitmap CreateAnnotationColorSwatch(Color color, int size)
         {
-            var bitmap = new Bitmap(16, 16);
-            using (var g = Graphics.FromImage(bitmap))
-            using (var brush = new SolidBrush(color))
-            using (var pen = new Pen(SystemColors.ControlDarkDark))
+            var bitmap = new Bitmap(size, size);
+            try
             {
-                g.Clear(Color.Transparent);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.FillEllipse(brush, 2, 2, 12, 12);
-                g.DrawEllipse(pen, 2, 2, 12, 12);
+                using (var g = Graphics.FromImage(bitmap))
+                using (var brush = new SolidBrush(color))
+                using (var pen = new Pen(SettingsPalette.Text, Math.Max(1f, size / 18f)))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    int inset = Math.Max(1, (int)Math.Round(size / 9f));
+                    var circle = new Rectangle(inset, inset, Math.Max(1, size - 2 * inset), Math.Max(1, size - 2 * inset));
+                    g.FillEllipse(brush, circle);
+                    g.DrawEllipse(pen, circle);
+                }
+                return bitmap;
             }
-            _annotationColorSwatches.Add(bitmap);
-            return bitmap;
+            catch { bitmap.Dispose(); throw; }
+        }
+
+        private void RefreshAnnotationColorMenuImages(int size)
+        {
+            // Build replacements before touching live items, so failure cannot
+            // leave the menu referencing disposed previews.
+            var updates = new List<KeyValuePair<ToolStripItem, Bitmap>>();
+            try
+            {
+                foreach (ToolStripItem item in _annotationColorMenu.Items)
+                    if (item.Tag is Color color)
+                        updates.Add(new KeyValuePair<ToolStripItem, Bitmap>(item, CreateAnnotationColorSwatch(color, size)));
+            }
+            catch
+            {
+                foreach (var update in updates) update.Value.Dispose();
+                throw;
+            }
+            foreach (var update in updates) update.Key.Image = update.Value;
+            foreach (var swatch in _annotationColorSwatches) swatch.Dispose();
+            _annotationColorSwatches.Clear();
+            foreach (var update in updates) _annotationColorSwatches.Add(update.Value);
         }
 
         private void ShowAnnotationColorMenu()
@@ -719,24 +1180,21 @@ namespace Kiritori
 
         private void DrawAnnotationColorMenuButton(Graphics graphics)
         {
-            var button = _annotationColorMenuButton;
+            var button = (PaletteActionButton)_annotationColorMenuButton;
             var selected = GetSelectedAnnotation();
             var color = selected == null ? _annotationStrokeColor : selected.StrokeColor;
-            var dpiScale = _annotationPalette.UiDpi / 96f;
-            var swatchSize = Math.Max(9, (int)Math.Round(12 * dpiScale));
-            var swatch = new Rectangle(Math.Max(2, (button.Width - swatchSize) / 2 - 2),
-                Math.Max(3, (button.Height - swatchSize) / 2 - 2), swatchSize, swatchSize);
+            var scale = _annotationPalette.UiDpi / 96f;
+            int size = Math.Max(9, (int)Math.Round(15 * scale));
+            var swatch = new Rectangle(Math.Max(2, (button.Width - (int)(13 * scale) - size) / 2),
+                (button.Height - size) / 2, size, size);
             using (var brush = new SolidBrush(button.Enabled ? color : SystemColors.ControlDark))
-            using (var pen = new Pen(button.Enabled ? SystemColors.ControlText : SystemColors.GrayText))
-            using (var arrow = new SolidBrush(button.Enabled ? SystemColors.ControlText : SystemColors.GrayText))
+            using (var pen = new Pen(ButtonGlyphColor(button.Enabled, false, false)))
             {
                 graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 graphics.FillEllipse(brush, swatch);
                 graphics.DrawEllipse(pen, swatch);
-                var x = button.Width - 7 * dpiScale;
-                var y = button.Height - 6 * dpiScale;
-                graphics.FillPolygon(arrow, new[] { new PointF(x - 2 * dpiScale, y), new PointF(x + 2 * dpiScale, y), new PointF(x, y + 2 * dpiScale) });
             }
+            DrawPaletteChevron(graphics, button.Width - 8 * scale, button.Height / 2f, scale, button.GlyphColor);
         }
 
         private void ShowAnnotationCustomColorDialog()
@@ -750,12 +1208,197 @@ namespace Kiritori
             }
         }
 
+        private static Color ButtonGlyphColor(bool enabled, bool selected, bool primary)
+        {
+            if (!enabled) return SettingsPalette.Muted;
+            if (primary) return SettingsPalette.OnAccent;
+            if (selected && SystemInformation.HighContrast) return SystemColors.HighlightText;
+            return SettingsPalette.Text;
+        }
+
+        private static void DrawPaletteButtonFace(Control control, Graphics graphics, bool hovered,
+            bool selected, bool primary, bool outlined)
+        {
+            var scale = ((control.FindForm() as AnnotationPaletteWindow)?.UiDpi ?? 96) / 96f;
+            graphics.Clear(SettingsPalette.Canvas);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var fill = primary && control.Enabled ? SettingsPalette.Accent :
+                selected ? SettingsPalette.Selection :
+                hovered && control.Enabled ? SettingsPalette.Hover :
+                outlined ? SettingsPalette.Card : SettingsPalette.Canvas;
+            var rect = new Rectangle(1, 1, Math.Max(1, control.Width - 3), Math.Max(1, control.Height - 3));
+            using (var path = SettingsPalette.Rounded(rect, Math.Max(2, (int)Math.Round(6 * scale))))
+            using (var brush = new SolidBrush(fill))
+            {
+                graphics.FillPath(brush, path);
+                if (outlined)
+                    using (var pen = new Pen(SettingsPalette.Border)) graphics.DrawPath(pen, path);
+            }
+        }
+
+        // Keep the native numeric editor and its full range/keyboard behavior
+        // inside the same rounded surface as the contextual style dropdown.
+        private sealed class PaletteWidthInput : NumericUpDown
+        {
+            internal void CommitPendingEdit()
+            {
+                if (UserEdit) ValidateEditText();
+            }
+        }
+
+        private sealed class PaletteNumericFrame : Panel
+        {
+            private readonly NumericUpDown _input;
+            private readonly Label _unit;
+            private readonly Func<Color> _sampleColor;
+            private readonly Func<bool> _fontTool;
+            internal PaletteNumericFrame(NumericUpDown input, Func<Color> sampleColor, Func<bool> fontTool)
+            {
+                _input = input; _sampleColor = sampleColor; _fontTool = fontTool;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
+                    ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+                Width = 102; Height = 34; TabStop = false;
+                _unit = new Label { Text = "px", BackColor = SettingsPalette.Card,
+                    ForeColor = SettingsPalette.Muted, TextAlign = ContentAlignment.MiddleLeft, TabStop = false };
+                Controls.Add(input); Controls.Add(_unit);
+                _input.GotFocus += (s, e) => Invalidate();
+                _input.LostFocus += (s, e) => Invalidate();
+                _input.ValueChanged += (s, e) => Invalidate();
+                LayoutChildren();
+            }
+            internal void RefreshColors() { _input.BackColor = SettingsPalette.Card; _input.ForeColor = SettingsPalette.Text; _unit.BackColor = SettingsPalette.Card; _unit.ForeColor = SettingsPalette.Muted; Invalidate(true); }
+            private float DpiScale => ((FindForm() as AnnotationPaletteWindow)?.UiDpi ?? 96) / 96f;
+            private int Px(int v) => Math.Max(1, (int)Math.Round(v * DpiScale));
+            private void LayoutChildren()
+            {
+                if (_input == null || _unit == null) return;
+                int left = Px(27), right = Px(20);
+                int height = Math.Min(Height - Px(6), _input.PreferredHeight);
+                _input.SetBounds(left, Math.Max(0, (Height - height) / 2), Math.Max(Px(24), Width - left - right - Px(4)), height);
+                _unit.SetBounds(Math.Max(0, Width - right - Px(1)), 0, right, Height);
+                // Label background must not paint across the rounded edge.
+                _unit.Height = Math.Max(1, Height - Px(8));
+                _unit.Top = Px(4);
+            }
+            protected override void OnResize(EventArgs e) { base.OnResize(e); LayoutChildren(); }
+            protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); LayoutChildren(); }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.Clear(SettingsPalette.Canvas);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var path = SettingsPalette.Rounded(new Rectangle(1, 1, Math.Max(1, Width - 3), Math.Max(1, Height - 3)), Px(6)))
+                using (var fill = new SolidBrush(SettingsPalette.Card))
+                using (var pen = new Pen(_input.ContainsFocus ? SettingsPalette.Accent : SettingsPalette.Border))
+                {
+                    e.Graphics.FillPath(fill, path); e.Graphics.DrawPath(pen, path);
+                }
+                var color = Enabled ? _sampleColor() : SystemColors.GrayText;
+                if (_fontTool())
+                    TextRenderer.DrawText(e.Graphics, "T", Font,
+                        new Rectangle(Px(4), 0, Px(20), Height), Enabled ? SettingsPalette.Text : SettingsPalette.Muted,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                else
+                {
+                    float line = Math.Max(1, Math.Min(Px(7), (float)_input.Value * DpiScale));
+                    using (var stroke = new Pen(color, line) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        e.Graphics.DrawLine(stroke, Px(8), Height / 2f, Px(21), Height / 2f);
+                }
+            }
+        }
+
+        private sealed class PaletteChoice : RadioButton
+        {
+            internal Action<Graphics> ContentPaint;
+            internal bool Swatch;
+            private bool _hover;
+            internal Color GlyphColor => ButtonGlyphColor(Enabled, Checked && !Swatch, false);
+            internal PaletteChoice()
+            {
+                SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
+                    ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+                AccessibleRole = AccessibleRole.RadioButton;
+                TabStop = true;
+            }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                DrawPaletteButtonFace(this, e.Graphics, _hover, Checked && !Swatch, false, false);
+                ContentPaint?.Invoke(e.Graphics);
+                if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -3, -3));
+            }
+            protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+            protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+            protected override void OnCheckedChanged(EventArgs e) { Invalidate(); base.OnCheckedChanged(e); }
+            protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+            protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+            protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        }
+
+        private sealed class PaletteActionButton : Button
+        {
+            internal Action<Graphics> ContentPaint;
+            internal bool Selected, Primary, Outlined;
+            private bool _hover;
+            internal Color GlyphColor => ButtonGlyphColor(Enabled, Selected, Primary);
+            internal PaletteActionButton()
+            {
+                SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
+                    ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+                TabStop = true;
+                AccessibleRole = AccessibleRole.PushButton;
+            }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                DrawPaletteButtonFace(this, e.Graphics, _hover, Selected, Primary, Outlined);
+                ContentPaint?.Invoke(e.Graphics);
+                if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -3, -3));
+            }
+            protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+            protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+            protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+            protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+            protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        }
+
         private sealed class AnnotationPaletteWindow : Form
         {
             private readonly SnapWindow _capture;
-            private Font _uiFont;
             internal int UiDpi { get; private set; } = 96;
-            internal AnnotationPaletteWindow(SnapWindow capture) { _capture = capture; }
+            internal AnnotationPaletteWindow(SnapWindow capture)
+            {
+                _capture = capture;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
+                    ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+            }
+            protected override CreateParams CreateParams
+            {
+                get { var cp = base.CreateParams; cp.ClassStyle |= 0x00020000; return cp; } // CS_DROPSHADOW
+            }
+            protected override void OnResize(EventArgs e) { base.OnResize(e); UpdatePaletteRegion(); }
+            private void UpdatePaletteRegion()
+            {
+                if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+                using (var path = SettingsPalette.Rounded(new Rectangle(Point.Empty, Size), Math.Max(4, UiDpi / 10)))
+                {
+                    var old = Region;
+                    Region = new Region(path);
+                    old?.Dispose();
+                }
+            }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                var bounds = new Rectangle(0, 0, Math.Max(1, ClientSize.Width - 1), Math.Max(1, ClientSize.Height - 1));
+                using (var path = SettingsPalette.Rounded(bounds, Math.Max(4, UiDpi / 10)))
+                using (var pen = new Pen(SettingsPalette.Border)) e.Graphics.DrawPath(pen, path);
+                if (_capture._annotationPaletteRows != null && _capture._annotationPaletteRows.Length > 1)
+                {
+                    var row = _capture._annotationPaletteRows[1];
+                    int y = row.Top - Math.Max(1, UiDpi / 48);
+                    using (var pen = new Pen(SettingsPalette.Border))
+                        e.Graphics.DrawLine(pen, Math.Max(5, UiDpi / 12), y, ClientSize.Width - Math.Max(5, UiDpi / 12), y);
+                }
+                base.OnPaint(e);
+            }
             [StructLayout(LayoutKind.Sequential)]
             private struct ClientRect { public int Left, Top, Right, Bottom; }
             [DllImport("user32.dll")]
@@ -773,22 +1416,23 @@ namespace Kiritori
             }
             internal void SetUiDpi(int dpi)
             {
-                if (_uiFont != null && UiDpi == dpi) return;
                 UiDpi = dpi;
-                var previous = _uiFont;
-                _uiFont = new Font("Segoe UI", 12F * dpi / 96F, FontStyle.Regular, GraphicsUnit.Pixel);
-                Font = _uiFont;
-                if (_capture._annotationStyleMenu != null) _capture._annotationStyleMenu.Font = _uiFont;
-                if (_capture._annotationColorMenu != null) _capture._annotationColorMenu.Font = _uiFont;
-                previous?.Dispose();
+                float size = 12F * dpi / 96F;
+                UiFont.Bind(this, size, FontStyle.Regular, GraphicsUnit.Pixel);
+                foreach (var menu in new[] { _capture._annotationStyleMenu, _capture._annotationArrowPickerMenu,
+                    _capture._annotationColorMenu, _capture._annotationToolPickerMenu, _capture._annotationOverflowMenu })
+                    UiFont.Bind(menu, size, FontStyle.Regular, GraphicsUnit.Pixel);
+                UpdatePaletteRegion();
                 Invalidate(true);
             }
-            protected override void Dispose(bool disposing)
-            {
-                base.Dispose(disposing);
-                if (disposing) { _uiFont?.Dispose(); _uiFont = null; }
-            }
             protected override bool ShowWithoutActivation => true;
+            protected override void OnSystemColorsChanged(EventArgs e)
+            {
+                base.OnSystemColorsChanged(e);
+                BackColor = SettingsPalette.Canvas;
+                _capture._annotationWidthFrame?.RefreshColors();
+                Invalidate(true);
+            }
             protected override void WndProc(ref Message message)
             {
                 base.WndProc(ref message);
@@ -797,20 +1441,7 @@ namespace Kiritori
             }
             protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
             {
-                if (keyData == Keys.Escape)
-                {
-                    if (_capture._annotationStyleMenu.Visible) return base.ProcessCmdKey(ref msg, keyData);
-                    _capture.FinishAnnotationsFromPalette();
-                    return true;
-                }
-                if (keyData == (Keys.Control | Keys.Z)) { _capture.UndoLastAnnotation(); return true; }
-                if (keyData == (Keys.Control | Keys.Y) || keyData == (Keys.Control | Keys.Shift | Keys.Z)) { _capture.RedoAnnotation(); return true; }
-                if (keyData == Keys.M || keyData == Keys.R || keyData == Keys.A)
-                {
-                    _capture.SetAnnotationTool(keyData == Keys.M ? AnnotationTool.Move : keyData == Keys.R ? AnnotationTool.Rectangle : AnnotationTool.Arrow);
-                    return true;
-                }
-                if (keyData == Keys.F6) { _capture.Activate(); return true; }
+                if (_capture.TryHandleEditorCommand(keyData, true)) return true;
                 return base.ProcessCmdKey(ref msg, keyData);
             }
             protected override void OnFormClosing(FormClosingEventArgs e)

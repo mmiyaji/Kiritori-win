@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Linq;
 using System.Windows.Forms;
 using Kiritori.Services.Logging;
@@ -14,7 +14,8 @@ namespace Kiritori.Services.Extensions
         public static bool TryEnsure(string id, IWin32Window owner = null, bool prompt = true, bool throwOnDecline = false)
         {
             if (string.IsNullOrWhiteSpace(id)) return false;
-            if (ExtensionsManager.IsInstalled(id)) return true;
+            if (ExtensionsManager.IsInstalled(id) && !ExtensionsManager.RequiresSecurityUpgrade(id)) return ExtensionsManager.IsEnabled(id);
+            if (ExtensionsManager.IsExplicitlyDisabled(id)) return false;
 
             // if (Helpers.PackagedHelper.IsPackaged())
             //     throw new NotSupportedException(SR.T("Extensions.InstallDialog.NotSupported", "Extension installation is not supported in packaged mode."));
@@ -27,24 +28,21 @@ namespace Kiritori.Services.Extensions
                 return false;
             }
 
-            if (prompt)
-            {
-                var r = MessageBox.Show(owner,
-                    SR.T("Extensions.InstallDialog.Confirm", "Do you want to install") + $"[{manifest.DisplayName ?? manifest.Id}] ({manifest.Version})",
-                    "Kiritori Extensions", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (r != DialogResult.Yes)
-                {
-                    if (throwOnDecline) throw new OperationCanceledException("User declined installing " + id);
-                    return false;
-                }
-            }
-
             try
             {
-                ExtensionsManager.Install(manifest);
+                if (prompt)
+                {
+                    if (!ExtDownloadDialog.Run(owner, manifest))
+                    {
+                        if (throwOnDecline) throw new OperationCanceledException("Module installation was not completed.");
+                        return false;
+                    }
+                }
+                else ExtensionsManager.Install(manifest);
                 Log.Info($"[AutoInstall] Installed: {manifest.Id} {manifest.Version}", "Extensions");
                 return true;
             }
+            catch (OperationCanceledException) { if (throwOnDecline) throw; return false; }
             catch (Exception ex)
             {
                 Log.Error($"[AutoInstall] Install failed: {manifest.Id} ({ex.Message})", "Extensions");

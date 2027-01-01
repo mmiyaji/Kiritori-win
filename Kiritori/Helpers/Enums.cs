@@ -43,6 +43,7 @@ namespace Kiritori.Helpers
         COPY = Keys.Control | Keys.C,
         CUT = Keys.Control | Keys.X,
         OCR = Keys.Control | Keys.T,
+        SELECT_TEXT = Keys.Control | Keys.Shift | Keys.T,
         PRINT = Keys.Control | Keys.P,
         MINIMIZE = Keys.Control | Keys.H,
         INFO = Keys.Control | Keys.I,

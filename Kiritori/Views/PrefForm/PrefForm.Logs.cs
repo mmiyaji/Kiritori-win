@@ -2,36 +2,52 @@ using Kiritori.Helpers;
 using Kiritori.Services.Logging;
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Configuration;
 using System.Drawing;
-using System.Linq;
+using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
-using System.Globalization;
 
 namespace Kiritori
 {
     public partial class PrefForm
     {
-        // ===== UI =====
         private bool _initLogTab;
         private RichTextBox _rtbLog;
-        private ComboBox _cmbLogLevel;
-        private Button _btnClear;
+        private ComboBox _cmbLogLevel; // display filter (backwards-compatible field/setting)
+        private ComboBox _cmbCaptureLogLevel;
+        private TextBox _txtLogSearch;
+        private Button _btnClear, _btnPauseLog, _btnCopyLog;
         private CheckBox _chkAutoScroll;
-
-        // ローカル同期（UI 追記時の多重呼び出し抑制用）
-        private readonly object _uiAppendSync = new object();
-
-        // 画面に表示するレベル（None は出さない）
+        private Timer _logRefreshTimer;
         private LogLevel _viewLevel = LogLevel.Info;
+        private bool _logPaused;
+        private bool _logNeedsRedraw = true;
+        private long _logClearSequence;
+        private long _logCursor;
+        private int _logRenderBatches;
 
-        // Settings キー
-        private const string SettingsKey_ViewLevel = "LogViewLevel";
-        private const string SettingsKey_AutoScroll = "LogViewAutoScroll";
+        private readonly Queue<LogRenderedRecord> _logRendered = new Queue<LogRenderedRecord>();
+        private struct LogRenderedRecord { public long Sequence; public int Length; public int Lines; }
 
-        /// <summary>コンストラクタの末尾などで呼んでください。</summary>
+        private static readonly LogLevel[] LogLevels =
+        {
+            LogLevel.Trace, LogLevel.Debug, LogLevel.Info, LogLevel.Warn, LogLevel.Error, LogLevel.Fatal, LogLevel.Off
+        };
+
+        private const int LogBatchMs = 100;
+        private const int WM_SETREDRAW_LOG = 0x000B;
+        private const int EM_GETFIRSTVISIBLELINE_LOG = 0x00CE;
+        private const int EM_LINESCROLL_LOG = 0x00B6;
+        private const int EM_GETSCROLLPOS_LOG = 0x04DD;
+        private const int EM_SETSCROLLPOS_LOG = 0x04DE;
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LogScrollPoint { public int X, Y; }
+        [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+        private static extern IntPtr SendLogMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+        private static extern IntPtr SendLogScrollMessage(IntPtr hwnd, int msg, IntPtr wParam, ref LogScrollPoint point);
+
         private void InitLogTab()
         {
             _initLogTab = true;
@@ -39,328 +55,417 @@ namespace Kiritori
             {
                 var root = new TableLayoutPanel
                 {
-                    Dock = DockStyle.Fill,
-                    ColumnCount = 1,
-                    RowCount = 2,
+                    Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4,
+                    Padding = new Padding(16, 6, 16, 12)
                 };
-                root.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 上部バー
-                root.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); // 出力
+                root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-                // --- 上部バー ---
-                var bar = new FlowLayoutPanel
-                {
-                    Dock = DockStyle.Top,
-                    AutoSize = true,
-                    FlowDirection = FlowDirection.LeftToRight,
-                    WrapContents = false,
-                    Padding = new Padding(8, 8, 8, 4)
-                };
+                var levels = NewLogToolbar();
+                _cmbCaptureLogLevel = NewLogLevelCombo("cmbCaptureLogLevel");
+                _cmbLogLevel = NewLogLevelCombo("cmbLogViewLevel");
+                levels.Controls.Add(NewLogLevelGroup("Log.CaptureLevel", _cmbCaptureLogLevel));
+                levels.Controls.Add(NewLogLevelGroup("Log.DisplayLevel", _cmbLogLevel));
+                _cmbCaptureLogLevel.SelectedIndexChanged += CaptureLogLevelChanged;
+                _cmbLogLevel.SelectedIndexChanged += DisplayLogLevelChanged;
 
-                _cmbLogLevel = new ComboBox
+                var search = new TableLayoutPanel
                 {
-                    DropDownStyle = ComboBoxStyle.DropDownList,
-                    Width = 140,
-                    Tag = "loc:Text.LogLevel"
+                    Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 1,
+                    Margin = new Padding(0, 0, 0, 6), Padding = new Padding(0)
                 };
-                _cmbLogLevel.Items.AddRange(new object[]
-                {
-                    "OFF", "INFO", "DEBUG", "TRACE", "WARN", "ERROR", "FATAL"
-                });
-                _cmbLogLevel.SelectedIndexChanged += (s, e) =>
-                {
-                    if (_initLogTab) return;
-                    _viewLevel = IndexToLevel(_cmbLogLevel.SelectedIndex);
-                    RedrawByFilter();          // 共有バッファから引き直し
-                    SaveLogViewPrefs();
+                search.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                search.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                var searchLabel = NewLogLabel("Log.Search");
+                _txtLogSearch = new TextBox { Name = "txtLogSearch", Dock = DockStyle.Fill, Margin = new Padding(6, 0, 0, 0) };
+                _txtLogSearch.AccessibleName = SR.T("Log.Search");
+                _txtLogSearch.TextChanged += (s, e) => _logNeedsRedraw = true;
+                search.Controls.Add(searchLabel, 0, 0);
+                search.Controls.Add(_txtLogSearch, 1, 0);
 
-                    var opt = Log.GetCurrentOptions();
-                    opt.MinLevel = _viewLevel; // OFF なら停止
-                    Log.Configure(opt);
-                    Log.Info($"Log level changed to {_viewLevel}", "Preferences");
-                };
-
-                _btnClear = new Button
+                var actions = NewLogToolbar();
+                _btnPauseLog = NewLogButton("btnPauseLog", "Log.Pause");
+                _btnPauseLog.Click += (s, e) =>
                 {
-                    Text = "Clear View",
-                    AutoSize = true,
-                    Tag = "loc:Text.ClearView"
+                    _logPaused = !_logPaused;
+                    SetLogPauseText();
+                    UpdateLogActivity();
                 };
-                _btnClear.Click += (s, e) =>
-                {
-                    // 画面だけクリア（共有バッファは残す）
-                    _rtbLog.Clear();
-                };
-
+                _btnCopyLog = NewLogButton("btnCopyLog", "Log.Copy");
+                _btnCopyLog.Click += (s, e) => CopyLogView();
+                _btnClear = NewLogButton("btnClearLog", "Text.ClearView");
+                _btnClear.Click += (s, e) => ClearLogView();
                 _chkAutoScroll = new CheckBox
                 {
-                    Text = "Auto Scroll to Latest",
-                    AutoSize = true,
-                    Checked = true,
-                    Tag = "loc:Text.AutoScrollToLatest"
+                    Name = "chkLogAutoScroll", Text = SR.T("Text.AutoScrollToLatest"), AutoSize = true,
+                    Tag = "loc:Text.AutoScrollToLatest", Anchor = AnchorStyles.Left, Margin = new Padding(4, 6, 0, 3)
                 };
-                _chkAutoScroll.CheckedChanged += (s, e) => SaveLogViewPrefs();
+                _chkAutoScroll.CheckedChanged += AutoScrollLogChanged;
+                actions.Controls.AddRange(new Control[] { _btnPauseLog, _btnCopyLog, _btnClear, _chkAutoScroll });
 
-                bar.Controls.Add(new Label
-                {
-                    AutoSize = true,
-                    Padding = new Padding(0, 6, 6, 0),
-                    Tag = "loc:Text.LogLevel"
-                });
-                bar.Controls.Add(_cmbLogLevel);
-                bar.Controls.Add(_btnClear);
-                bar.Controls.Add(_chkAutoScroll);
-
-                // --- 出力部 ---
                 _rtbLog = new RichTextBox
                 {
-                    Dock = DockStyle.Fill,
-                    ReadOnly = true,
-                    DetectUrls = false,
-                    WordWrap = false,
-                    HideSelection = false,
-                    BorderStyle = BorderStyle.None,
-                    BackColor = SystemColors.Window,
-                    Font = new Font("Consolas", 9.0f, FontStyle.Regular, GraphicsUnit.Point)
+                    Name = "rtbLog", Dock = DockStyle.Fill, ReadOnly = true, DetectUrls = false,
+                    WordWrap = false, HideSelection = false, BorderStyle = BorderStyle.FixedSingle,
+                    Margin = new Padding(0), BackColor = SystemColors.Window,
+                    Font = new Font("Consolas", 9.0f, FontStyle.Regular, GraphicsUnit.Point),
+                    AccessibleName = SR.T("Log.Output")
                 };
 
-                // ルートに載せる
-                root.Controls.Add(bar, 0, 0);
-                root.Controls.Add(_rtbLog, 0, 1);
+                root.Controls.Add(levels, 0, 0);
+                root.Controls.Add(search, 0, 1);
+                root.Controls.Add(actions, 0, 2);
+                root.Controls.Add(_rtbLog, 0, 3);
+                tabLogs.Controls.Add(root);
 
-                // 既存の TabControl に追加（名前は環境に合わせて）
-                this.tabLogs.Controls.Add(root);
+                var settings = Properties.Settings.Default;
+                if (!Enum.TryParse(settings.LogViewLevel, true, out _viewLevel) || !Enum.IsDefined(typeof(LogLevel), _viewLevel))
+                    _viewLevel = LogLevel.Info;
+                _cmbLogLevel.SelectedIndex = IndexOfLogLevel(_viewLevel);
+                var collector = Log.GetCurrentOptions();
+                _cmbCaptureLogLevel.SelectedIndex = IndexOfLogLevel(collector.Enabled ? collector.MinLevel : LogLevel.Off);
+                _chkAutoScroll.Checked = settings.LogViewAutoScroll;
+                _btnCopyLog.Enabled = false;
+                UpdateLogTooltips();
 
-                // 既定値＆保存値の復元
-                LoadLogViewPrefs();
-                var engineLv = Log.GetCurrentOptions()?.MinLevel ?? LogLevel.Info;
-                _viewLevel = engineLv;
-                _cmbLogLevel.SelectedIndex = LevelToIndex(_viewLevel);
-
-                // 共有バッファから初期再描画
-                RedrawByFilter();
+                _logRefreshTimer = new Timer { Interval = LogBatchMs };
+                _logRefreshTimer.Tick += (s, e) => RenderLogView();
+                tabControl.SelectedIndexChanged += LogVisibilityChanged;
+                tabLogs.VisibleChanged += LogVisibilityChanged;
+                _rtbLog.HandleCreated += LogVisibilityChanged;
+                _rtbLog.VisibleChanged += LogVisibilityChanged;
+                Shown += LogVisibilityChanged;
+                VisibleChanged += LogVisibilityChanged;
+                Resize += LogVisibilityChanged;
+                SR.CultureChanged += UpdateLogTooltips;
             }
-            finally
-            {
-                _initLogTab = false;
-            }
+            finally { _initLogTab = false; }
 
-            // ロガーへ接続（複数フォームでも OK：各フォームが購読）
-            Log.LogWritten += OnLogWritten;
-
-            Log.Info("Log tab initialized", "Preferences");
+            // No per-record UI subscriber. The shared sink captures even when
+            // preferences are closed; a visible timer consumes one batch.
+            UpdateLogActivity();
         }
 
-        private static LogLevel IndexToLevel(int idx)
+        private static FlowLayoutPanel NewLogToolbar() => new FlowLayoutPanel
         {
-            switch (idx)
+            Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true, Padding = new Padding(0), Margin = new Padding(0, 0, 0, 6)
+        };
+
+        private static Label NewLogLabel(string key) => new Label
+        {
+            Text = SR.T(key), Tag = "loc:" + key, AutoSize = true,
+            Anchor = AnchorStyles.Left, Margin = new Padding(0, 5, 0, 3)
+        };
+
+        private static FlowLayoutPanel NewLogLevelGroup(string key, Control combo)
+        {
+            var group = new FlowLayoutPanel
             {
-                case 0: return LogLevel.Off;
-                case 1: return LogLevel.Info;
-                case 2: return LogLevel.Debug;
-                case 3: return LogLevel.Trace;
-                case 4: return LogLevel.Warn;
-                case 5: return LogLevel.Error;
-                case 6: return LogLevel.Fatal;
-                default: return LogLevel.Info;
+                AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
+                Margin = new Padding(0, 0, 12, 2), Padding = new Padding(0)
+            };
+            group.Controls.Add(NewLogLabel(key));
+            group.Controls.Add(combo);
+            return group;
+        }
+
+        private static ComboBox NewLogLevelCombo(string name)
+        {
+            var combo = new ComboBox
+            {
+                Name = name, DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 92, Margin = new Padding(6, 0, 0, 0)
+            };
+            foreach (var level in LogLevels) combo.Items.Add(LevelShort(level));
+            return combo;
+        }
+
+        private static Button NewLogButton(string name, string key) => new SettingsActionButton
+        {
+            Name = name, Text = SR.T(key), Tag = "loc:" + key, AutoSize = true,
+            Margin = new Padding(0, 0, 6, 0)
+        };
+
+        private static int IndexOfLogLevel(LogLevel level)
+        {
+            var index = Array.IndexOf(LogLevels, level);
+            return index >= 0 ? index : Array.IndexOf(LogLevels, LogLevel.Info);
+        }
+
+        private static LogLevel SelectedLevel(ComboBox combo) =>
+            combo.SelectedIndex >= 0 && combo.SelectedIndex < LogLevels.Length
+                ? LogLevels[combo.SelectedIndex] : LogLevel.Info;
+
+        private static string LevelShort(LogLevel level) => level.ToString().ToUpperInvariant();
+
+        private void CaptureLogLevelChanged(object sender, EventArgs e)
+        {
+            if (_initLogTab || _loadingUi) return;
+            var level = SelectedLevel(_cmbCaptureLogLevel);
+            var settings = Properties.Settings.Default;
+            var oldEnabled = settings.LogEnabled;
+            var oldLevel = settings.LogMinLevel;
+            var opt = Log.GetCurrentOptions();
+            settings.LogEnabled = level != LogLevel.Off;
+            settings.LogMinLevel = (int)level;
+            if (PersistSettingsOnly(nameof(settings.LogEnabled), nameof(settings.LogMinLevel)))
+            {
+                opt.Enabled = level != LogLevel.Off;
+                opt.MinLevel = level;
+                Log.Configure(opt);
+            }
+            else
+            {
+                settings.LogEnabled = oldEnabled;
+                settings.LogMinLevel = oldLevel;
+                _initLogTab = true;
+                try { _cmbCaptureLogLevel.SelectedIndex = IndexOfLogLevel(opt.Enabled ? opt.MinLevel : LogLevel.Off); }
+                finally { _initLogTab = false; }
+                ShowLogPreferenceFailure();
             }
         }
 
-        private int LevelToIndex(LogLevel lv)
+        private void DisplayLogLevelChanged(object sender, EventArgs e)
         {
-            if (lv == LogLevel.Off) return 0;
-            switch (lv)
+            if (_initLogTab || _loadingUi) return;
+            var selected = SelectedLevel(_cmbLogLevel);
+            var settings = Properties.Settings.Default;
+            var old = settings.LogViewLevel;
+            settings.LogViewLevel = selected.ToString();
+            if (PersistSettingsOnly(nameof(settings.LogViewLevel)))
             {
-                case LogLevel.Info: return 1;
-                case LogLevel.Debug: return 2;
-                case LogLevel.Trace: return 3;
-                case LogLevel.Warn: return 4;
-                case LogLevel.Error: return 5;
-                case LogLevel.Fatal: return 6;
-                default: return 1;
+                _viewLevel = selected;
+                _logNeedsRedraw = true;
+            }
+            else
+            {
+                settings.LogViewLevel = old;
+                _initLogTab = true;
+                try { _cmbLogLevel.SelectedIndex = IndexOfLogLevel(_viewLevel); }
+                finally { _initLogTab = false; }
+                ShowLogPreferenceFailure();
             }
         }
 
-        private void LoadLogViewPrefs()
+        private void AutoScrollLogChanged(object sender, EventArgs e)
         {
-            try
+            if (_initLogTab || _loadingUi) return;
+            var settings = Properties.Settings.Default;
+            bool old = settings.LogViewAutoScroll;
+            settings.LogViewAutoScroll = _chkAutoScroll.Checked;
+            if (!PersistSettingsOnly(nameof(settings.LogViewAutoScroll)))
             {
-                var lvString = Properties.Settings.Default[SettingsKey_ViewLevel] as string;
-                LogLevel lv;
-                if (!string.IsNullOrEmpty(lvString) && Enum.TryParse(lvString, out lv))
-                    _viewLevel = lv;
-
-                var auto = Properties.Settings.Default[SettingsKey_AutoScroll] as string;
-                bool autoScroll;
-                _chkAutoScroll.Checked = bool.TryParse(auto, out autoScroll) ? autoScroll : true;
+                settings.LogViewAutoScroll = old;
+                _initLogTab = true;
+                try { _chkAutoScroll.Checked = old; }
+                finally { _initLogTab = false; }
+                ShowLogPreferenceFailure();
             }
-            catch
-            { 
-                Log.Debug("LoadLogViewPrefs: Could not load log view prefs", "Preferences");
-            }
-
-            _cmbLogLevel.SelectedIndex = LevelToIndex(_viewLevel);
+            if (CanRenderLogs && _chkAutoScroll.Checked) ScrollLogToLatest();
         }
 
-        private void SaveLogViewPrefs()
+        private void ShowLogPreferenceFailure() => MessageBox.Show(this, SR.T("Log.SaveFailed"), SR.T("Tab.Logs"),
+            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+
+        private void SetLogPauseText()
         {
-            try
-            {
-                Properties.Settings.Default[SettingsKey_ViewLevel] = _viewLevel.ToString();
-                Properties.Settings.Default[SettingsKey_AutoScroll] = _chkAutoScroll.Checked.ToString();
-                Properties.Settings.Default.Save();
-            }
-            catch
-            { 
-                Log.Debug("SaveLogViewPrefs: Could not save log view prefs", "Preferences");
-            }
+            var key = _logPaused ? "Log.Resume" : "Log.Pause";
+            _btnPauseLog.Tag = "loc:" + key;
+            _btnPauseLog.Text = SR.T(key);
         }
 
-        /// <summary>外部から PrefForm のビューにも流したい場合に使用。</summary>
-        public void AppendLog(LogLevel level, string message)
+        private void UpdateLogTooltips()
         {
-            var now = DateTime.Now;
-            // 共有バッファに積む（必ず先）
-            LogViewSharedBuffer.Add(now, level, message);
-
-            // 表示フィルタに合致すれば即時追記
-            if (level >= _viewLevel && _viewLevel != LogLevel.Off)
+            if (IsDisposed || Disposing || _txtLogSearch == null) return;
+            if (IsHandleCreated && InvokeRequired)
             {
-                AppendToRtb(new Kiritori.Services.Logging.LogItem
-                {
-                    Time = now,
-                    Level = level,
-                    Message = message
-                });
-            }
-        }
-
-        private void AppendToRtb(Kiritori.Services.Logging.LogItem item)
-        {
-            if (this.IsDisposed) return;
-
-            if (InvokeRequired)
-            {
-                BeginInvoke((Action)(() => AppendToRtb(item)));
+                try { BeginInvoke((Action)UpdateLogTooltips); } catch (InvalidOperationException) { }
                 return;
             }
+            _txtLogSearch.AccessibleName = SR.T("Log.Search");
+            _rtbLog.AccessibleName = SR.T("Log.Output");
+            _cmbCaptureLogLevel.AccessibleName = SR.T("Log.CaptureLevel");
+            _cmbLogLevel.AccessibleName = SR.T("Log.DisplayLevel");
+            if (toolTip1 == null) return;
+            toolTip1.SetToolTip(_cmbCaptureLogLevel, SR.T("Log.CaptureTip"));
+            toolTip1.SetToolTip(_cmbLogLevel, SR.T("Log.DisplayTip"));
+            toolTip1.SetToolTip(_txtLogSearch, SR.T("Log.SearchTip"));
+            toolTip1.SetToolTip(_btnPauseLog, SR.T("Log.PauseTip"));
+            toolTip1.SetToolTip(_btnCopyLog, SR.T("Log.CopyTip"));
+            toolTip1.SetToolTip(_btnClear, SR.T("Log.ClearTip"));
+        }
 
-            // まとめて追記する箇所があるのでレイアウト抑制
-            lock (_uiAppendSync)
+        private bool CanRenderLogs => !_logPaused && !IsDisposed && !Disposing && Visible &&
+            WindowState != FormWindowState.Minimized && tabControl.SelectedTab == tabLogs &&
+            _rtbLog != null && _rtbLog.IsHandleCreated && _rtbLog.Visible;
+
+        private void LogVisibilityChanged(object sender, EventArgs e) => UpdateLogActivity();
+
+        private void UpdateLogActivity()
+        {
+            if (_logRefreshTimer == null) return;
+            if (CanRenderLogs) _logRefreshTimer.Start();
+            else _logRefreshTimer.Stop();
+        }
+
+        // Explicit writes may still use this API; rendering remains entirely
+        // cursor-based, regardless of which thread produced the record.
+        public void AppendLog(LogLevel level, string message) =>
+            LogViewSharedBuffer.Add(DateTime.Now, level, message);
+
+        private void ClearLogView()
+        {
+            // Clear only this view. The shared ring and disk logs are not
+            // touched; hidden/pause/filter refreshes cannot resurrect records
+            // cleared in this view.
+            _logClearSequence = LogViewSharedBuffer.LatestSequence;
+            _logCursor = _logClearSequence;
+            _logRendered.Clear();
+            _rtbLog.Clear();
+            _btnCopyLog.Enabled = false;
+        }
+
+        private string GetLogCopyText() => _rtbLog.SelectionLength > 0 ? _rtbLog.SelectedText : _rtbLog.Text;
+
+        private void CopyLogView()
+        {
+            var text = GetLogCopyText();
+            if (string.IsNullOrEmpty(text)) return;
+            try { Clipboard.SetText(text); }
+            catch (Exception ex)
             {
-                var sb = new StringBuilder(64 + (item.Message != null ? item.Message.Length : 0));
-                sb.Append(FormatTimestamp(item.Time)).Append('\t');
-                sb.Append(LevelShort(item.Level)).Append('\t');
-                sb.Append(item.Message ?? string.Empty);
-                var line = sb.ToString();
-                if (!line.EndsWith(Environment.NewLine))
-                    line += Environment.NewLine;
+                Log.Debug("Could not copy logs: " + ex.Message, "Preferences");
+                MessageBox.Show(this, SR.T("Log.CopyFailed"), SR.T("Tab.Logs"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
 
-                _rtbLog.SuspendLayout();
-                try
+        private void ScrollLogToLatest()
+        {
+            _rtbLog.SelectionStart = _rtbLog.TextLength;
+            _rtbLog.SelectionLength = 0;
+            _rtbLog.ScrollToCaret();
+        }
+
+        private void RenderLogView()
+        {
+            if (!CanRenderLogs) { UpdateLogActivity(); return; }
+            bool rebuild = _logNeedsRedraw;
+            var batch = LogViewSharedBuffer.ReadAfter(rebuild ? _logClearSequence : Math.Max(_logCursor, _logClearSequence));
+            var content = new StringBuilder();
+            int trim = 0, trimLines = 0;
+            if (rebuild) _logRendered.Clear();
+            else
+                while (_logRendered.Count > 0 && _logRendered.Peek().Sequence < batch.FirstSequence)
                 {
-                    _rtbLog.AppendText(line);
+                    var expired = _logRendered.Dequeue();
+                    trim += expired.Length;
+                    trimLines += expired.Lines;
+                }
 
-                    if (_chkAutoScroll.Checked)
+            string query = _txtLogSearch.Text.Trim();
+            var timestampFormat = Log.GetCurrentOptions().TimestampFormat;
+            foreach (var item in batch.Items)
+            {
+                if (_viewLevel == LogLevel.Off || item.Level < _viewLevel || item.Level == LogLevel.Off) continue;
+                var line = FormatLogLine(item, timestampFormat);
+                if (query.Length != 0 && line.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                content.Append(line);
+                int lines = 0;
+                foreach (char c in line) if (c == '\n') lines++;
+                _logRendered.Enqueue(new LogRenderedRecord { Sequence = item.Sequence, Length = line.Length, Lines = lines });
+            }
+            _logCursor = batch.LatestSequence;
+            _logNeedsRedraw = false;
+            if (!rebuild && trim == 0 && content.Length == 0) return;
+
+            var scroll = new LogScrollPoint();
+            var handle = _rtbLog.Handle;
+            var start = _rtbLog.SelectionStart;
+            var selectionLength = _rtbLog.SelectionLength;
+            int firstVisibleLine = 0;
+            if (!_chkAutoScroll.Checked)
+            {
+                SendLogScrollMessage(handle, EM_GETSCROLLPOS_LOG, IntPtr.Zero, ref scroll);
+                firstVisibleLine = SendLogMessage(handle, EM_GETFIRSTVISIBLELINE_LOG, IntPtr.Zero, IntPtr.Zero).ToInt32();
+            }
+            SendLogMessage(handle, WM_SETREDRAW_LOG, IntPtr.Zero, IntPtr.Zero);
+            try
+            {
+                if (rebuild) _rtbLog.Text = content.ToString();
+                else
+                {
+                    if (trim > 0)
                     {
-                        _rtbLog.SelectionStart = _rtbLog.TextLength;
-                        _rtbLog.SelectionLength = 0;
-                        _rtbLog.ScrollToCaret();
+                        // EM_REPLACESEL is ignored by a read-only RichEdit.
+                        _rtbLog.ReadOnly = false;
+                        try
+                        {
+                            _rtbLog.Select(0, Math.Min(trim, _rtbLog.TextLength));
+                            _rtbLog.SelectedText = string.Empty;
+                        }
+                        finally { _rtbLog.ReadOnly = true; }
+                    }
+                    if (content.Length > 0) _rtbLog.AppendText(content.ToString());
+                }
+                if (_chkAutoScroll.Checked) ScrollLogToLatest();
+                else
+                {
+                    start = Math.Max(0, Math.Min(_rtbLog.TextLength, start - trim));
+                    _rtbLog.Select(start, Math.Min(selectionLength, _rtbLog.TextLength - start));
+                    SendLogScrollMessage(handle, EM_SETSCROLLPOS_LOG, IntPtr.Zero, ref scroll);
+                    if (trimLines > 0)
+                    {
+                        // Keep the same surviving reading line when the ring
+                        // evicts records ahead of the viewport.
+                        int nowVisible = SendLogMessage(handle, EM_GETFIRSTVISIBLELINE_LOG, IntPtr.Zero, IntPtr.Zero).ToInt32();
+                        int target = Math.Max(0, firstVisibleLine - trimLines);
+                        SendLogMessage(handle, EM_LINESCROLL_LOG, IntPtr.Zero, new IntPtr(target - nowVisible));
                     }
                 }
-                finally
-                {
-                    _rtbLog.ResumeLayout();
-                }
-            }
-        }
-
-        private static string LevelShort(LogLevel lv)
-        {
-            switch (lv)
-            {
-                case LogLevel.Trace: return "TRACE";
-                case LogLevel.Debug: return "DEBUG";
-                case LogLevel.Info: return "INFO";
-                case LogLevel.Warn: return "WARN";
-                case LogLevel.Error: return "ERROR";
-                case LogLevel.Fatal: return "FATAL";
-                case LogLevel.Off: return "OFF";
-                default: return lv.ToString().ToUpperInvariant();
-            }
-        }
-
-        private void RedrawByFilter()
-        {
-            if (this.IsDisposed) return;
-
-            if (InvokeRequired)
-            {
-                BeginInvoke((Action)RedrawByFilter);
-                return;
-            }
-
-            _rtbLog.SuspendLayout();
-            try
-            {
-                _rtbLog.Clear();
-                if (_viewLevel == LogLevel.Off) return;
-
-                // 共有バッファからスナップショットを取得して再描画
-                List<Kiritori.Services.Logging.LogItem> snap = LogViewSharedBuffer.Snapshot();
-                for (int i = 0; i < snap.Count; i++)
-                {
-                    var it = snap[i];
-                    if (it.Level >= _viewLevel)
-                        AppendToRtb(it);
-                }
+                _btnCopyLog.Enabled = _rtbLog.TextLength > 0;
+                _logRenderBatches++;
             }
             finally
             {
-                _rtbLog.ResumeLayout();
+                SendLogMessage(handle, WM_SETREDRAW_LOG, new IntPtr(1), IntPtr.Zero);
+                _rtbLog.Invalidate();
             }
         }
 
-        private void OnLogWritten(DateTime time, LogLevel level, string category, string message, Exception ex)
+        private static string FormatLogLine(LogItem item, string format)
         {
-            // 共有バッファへの積み込みは常駐シンクが担当済み
-            var msg = BuildMessageOnly(category, message, ex);
-            // ここではビュー追従のみ
-            _ui.Post(_ => AppendLogFromEvent(time, level, msg), null);
-        }
-        private void AppendLogFromEvent(DateTime time, LogLevel level, string message)
-        {
-            if (level >= _viewLevel && _viewLevel != LogLevel.Off)
-            {
-                AppendToRtb(new Kiritori.Services.Logging.LogItem
-                {
-                    Time = time,
-                    Level = level,
-                    Message = message ?? string.Empty
-                });
-            }
+            if (string.IsNullOrWhiteSpace(format)) format = "HH:mm:ss.fff";
+            string timestamp;
+            try { timestamp = item.Time.ToString(format, CultureInfo.InvariantCulture); }
+            catch (FormatException) { timestamp = item.Time.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture); }
+            timestamp = NormalizeLogText(timestamp);
+            var message = NormalizeLogText(item.Message ?? string.Empty);
+            return timestamp + "\t" + LevelShort(item.Level) + "\t" + message +
+                (message.EndsWith("\n", StringComparison.Ordinal) ? "" : "\n");
         }
 
-        private static string BuildMessageOnly(string cat, string msg, Exception ex)
-        {
-            var sb = new StringBuilder();
-            if (!string.IsNullOrEmpty(cat)) sb.Append('[').Append(cat).Append("] ");
-            sb.Append(msg ?? "");
-            if (ex != null) sb.Append(" | EX: ").Append(ex.GetType().Name).Append(": ").Append(ex.Message);
-            return sb.ToString();
-        }
+        private static string NormalizeLogText(string text) =>
+            text.Replace("\r\n", "\n").Replace('\r', '\n').Replace('\0', '\uFFFD');
 
-        private static string FormatTimestamp(DateTime t)
-        {
-            var fmt = Properties.Settings.Default != null ? Properties.Settings.Default.LogTimestampFormat : null;
-            if (string.IsNullOrWhiteSpace(fmt)) fmt = "HH:mm:ss.fff";
-            try { return t.ToString(fmt, CultureInfo.InvariantCulture); }
-            catch { return t.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture); }
-        }
-
-        // PrefForm を閉じるたびに共有バッファは保持。購読だけ外す。
         private void DisposeLogTab()
         {
-            Log.LogWritten -= OnLogWritten;
+            if (_logRefreshTimer == null) return;
+            tabControl.SelectedIndexChanged -= LogVisibilityChanged;
+            tabLogs.VisibleChanged -= LogVisibilityChanged;
+            _rtbLog.HandleCreated -= LogVisibilityChanged;
+            _rtbLog.VisibleChanged -= LogVisibilityChanged;
+            Shown -= LogVisibilityChanged;
+            VisibleChanged -= LogVisibilityChanged;
+            Resize -= LogVisibilityChanged;
+            SR.CultureChanged -= UpdateLogTooltips;
+            _logRefreshTimer.Stop();
+            _logRefreshTimer.Dispose();
+            _logRefreshTimer = null;
+            _logRendered.Clear();
         }
     }
 }
